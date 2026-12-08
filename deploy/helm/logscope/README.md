@@ -273,6 +273,12 @@ buckets.
   timeout (30 min) behind, the pipeline is stale: `<`/`<=` rules report
   *unknown* instead of firing on missing data, and one `pipeline_stale` alert
   goes to the default (environment Mattermost) channel.
+- **Monitoring the monitor.** Two more alerts go to the same default channel:
+  `rules_unknown` while any rule has been *unknown* for 2 evaluations in a
+  row for a reason of its own (its count took longer than 2 s or failed, its
+  saved view was deleted), so a rule that stops evaluating under load is
+  never silent; and `disk_space` (see "Disk space" below). `/api/status` →
+  `alerts.rules_unknown` lists those rules.
 - **States.** ok → pending (until the required consecutive breaches) →
   firing → resolved → ok. Notifications on firing, again every
   `renotify` interval while firing (default 6 h), and on resolved if enabled.

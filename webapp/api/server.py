@@ -1486,6 +1486,7 @@ class WebApp:
             # Alert windows end here, not at now (see alerts.compute_watermark).
             status["watermark"] = self.alerts.watermark()
             status["alerts"] = {"firing": self.alerts.firing_count(), "pipeline_stale": self.alerts.pipeline_firing(),
+                                "rules_unknown": self.alerts.unknown_rules(),
                                 "disk_space": self.alerts.meta_firing(DISK_GROUP),
                                 "last_tick_at": self.alerts.last_tick_at, "last_error": self.alerts.last_error,
                                 "delivery": self.alerts.delivery_status()}

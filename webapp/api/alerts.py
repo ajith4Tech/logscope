@@ -23,10 +23,14 @@ A muted rule records events but sends nothing. Every transition is an
 alert_events row, and the in-memory state is rebuilt from them at start, so
 a restart neither forgets a firing alert nor notifies it again.
 
-Monitoring the monitor: besides pipeline_stale, disk_space goes to the default
-channel through the same durable delivery. It fires on the state the web app
-reports (see set_disk_check): the cache volume or database near its limit, or
-records pruned early for space.
+Monitoring the monitor: besides pipeline_stale, two more rule-less alerts go
+to the default channel through the same durable delivery. rules_unknown fires
+while any rule has been unknown for RULE_UNKNOWN_EVALS evaluations in a row
+for a reason of its own (its count timed out or failed, its saved view is
+gone): under load such a rule would otherwise stop firing without a trace.
+Unknowns caused by the pipeline (no watermark yet, stale) are pipeline_stale's.
+disk_space fires on the state the web app reports (see set_disk_check): the
+cache volume or database near its limit, or records pruned early for space.
 
 Delivery is durable: a notification is an alert_events row with
 notified = queued and its next_attempt_at; the delivery thread sends what is
@@ -94,9 +98,14 @@ SAMPLE_ROWS = 500
 SPARK_POINTS = 30
 STALE_FACTOR = 3
 PIPELINE_GROUP = "pipeline_stale"
+RULES_UNKNOWN_GROUP = "rules_unknown"
 DISK_GROUP = "disk_space"
 # Rule-less alerts about Logscope itself, kept in the evaluation state.
-META_GROUPS = (PIPELINE_GROUP, DISK_GROUP)
+META_GROUPS = (PIPELINE_GROUP, RULES_UNKNOWN_GROUP, DISK_GROUP)
+# rules_unknown fires once a rule has been unknown (for a reason of its own)
+# this many evaluations in a row: one slow count is not an alert.
+RULE_UNKNOWN_EVALS = 2
+RULES_UNKNOWN_LISTED = 10
 # alert_events.notified: what happened to the notification of this event.
 # NOTIFY_FAILED is only found in rows written before durable delivery.
 NOTIFY_NONE, NOTIFY_SENT, NOTIFY_QUEUED, NOTIFY_FAILED, NOTIFY_FAILED_FINAL, NOTIFY_SUPERSEDED = 0, 1, 2, 3, 4, 5
@@ -446,6 +455,9 @@ class RuleRuntime:
     last_window_end: datetime | None = None
     overflow: int = 0
     unknown_reason: str | None = None
+    # Consecutive evaluations that could not be made for a reason of the
+    # rule's own (not the pipeline's); see rules_unknown.
+    unknown_streak: int = 0
     spark: list[float] = field(default_factory=list)
 
 
@@ -675,8 +687,14 @@ class AlertEngine:
             if mark["stale"] and rule["op"] in ABSENCE_OPS:
                 self._mark_unknown(rule, runtime, "the pipeline is stale", now)
                 continue
-            self.evaluate(rule, at, now)
+            try:
+                self.evaluate(rule, at, now)
+            except sqlite3.Error as exc:
+                # One rule's failing count must not stop the others.
+                self._mark_unknown(rule, runtime, f"the count failed ({type(exc).__name__})", now, own=True)
+                continue
             evaluated += 1
+        self._rules_unknown_alert(now)
         self._disk_alert(now)
         if self._last_prune is None or (now - self._last_prune).total_seconds() >= PRUNE_EVERY_SECS:
             self._last_prune = now
@@ -684,9 +702,14 @@ class AlertEngine:
         self.last_tick_at = iso_js(now)
         return {"watermark": mark["at"], "stale": mark["stale"], "evaluated": evaluated}
 
-    def _mark_unknown(self, rule: dict[str, Any], runtime: RuleRuntime, reason: str, now: datetime) -> None:
+    def _mark_unknown(self, rule: dict[str, Any], runtime: RuleRuntime, reason: str, now: datetime, *,
+                      own: bool = False) -> None:
+        """The rule cannot be evaluated now. `own`: for a reason of the rule's
+        own (timeout, failed count, missing view), counted towards
+        rules_unknown; the pipeline's reasons are pipeline_stale's."""
         with self._lock:
             runtime.unknown_reason = reason
+            runtime.unknown_streak = runtime.unknown_streak + 1 if own else 0
             runtime.last_eval_at = now
             if rule["group_by"] == "none":
                 self._groups.setdefault((rule["id"], ""), GroupState())
@@ -700,7 +723,7 @@ class AlertEngine:
         window = (at - timedelta(seconds=rule["window_s"]), at)
         filters = self.rules.view_filters(rule["view_id"])
         if filters is None:
-            self._mark_unknown(rule, runtime, "its saved view is missing", now)
+            self._mark_unknown(rule, runtime, "its saved view is missing", now, own=True)
             return {"unknown": True}
         params = {**view_params(filters), "start": iso_js(window[0]), "end": iso_js(window[1])}
         try:
@@ -708,7 +731,7 @@ class AlertEngine:
                 params, metric=rule["metric"], group_by=rule["group_by"], max_groups=rule["max_groups"],
                 lowest_first=rule["op"] in ABSENCE_OPS, timeout_secs=QUERY_TIMEOUT_SECS)
         except TimeoutError:
-            self._mark_unknown(rule, runtime, f"the count took longer than {QUERY_TIMEOUT_SECS:g} s", now)
+            self._mark_unknown(rule, runtime, f"the count took longer than {QUERY_TIMEOUT_SECS:g} s", now, own=True)
             return {"unknown": True}
         values: dict[str, float | None] = dict(result["groups"])
         with self._lock:
@@ -726,6 +749,7 @@ class AlertEngine:
             runtime.last_window_end = at
             runtime.overflow = int(result["overflow"])
             runtime.unknown_reason = None
+            runtime.unknown_streak = 0
             numeric = [v for v in values.values() if v is not None]
             if numeric:
                 pick = min(numeric) if rule["op"] in ABSENCE_OPS else max(numeric)
@@ -800,6 +824,21 @@ class AlertEngine:
             elif not firing and group.state == "firing":
                 self._event(None, group_key, "firing", "resolved", notify=True, detail=json.dumps(detail))
                 group.state, group.since = "ok", iso_js(now)
+
+    def unknown_rules(self) -> list[dict[str, Any]]:
+        """Enabled rules unknown for RULE_UNKNOWN_EVALS evaluations in a row
+        for a reason of their own: [{id, name, reason, evals}]."""
+        names = {rule["id"]: rule["name"] for rule in self.rules.list() if rule["enabled"]}
+        with self._lock:
+            return [{"id": rule_id, "name": names[rule_id], "reason": runtime.unknown_reason,
+                     "evals": runtime.unknown_streak}
+                    for rule_id, runtime in sorted(self._runtime.items())
+                    if rule_id in names and runtime.unknown_streak >= RULE_UNKNOWN_EVALS]
+
+    def _rules_unknown_alert(self, now: datetime) -> None:
+        unknown = self.unknown_rules()
+        self._meta_alert(RULES_UNKNOWN_GROUP, bool(unknown),
+                         {"count": len(unknown), "rules": unknown[:RULES_UNKNOWN_LISTED]}, now)
 
     def set_disk_check(self, check: Callable[[], dict[str, Any] | None]) -> None:
         """check() -> {"alert": bool, ...detail} (or None: unknown, no change),
@@ -1097,6 +1136,8 @@ class AlertEngine:
     def meta_message(self, event: dict[str, Any]) -> Message:
         """The notification of a rule-less alert about Logscope itself."""
         group_key = event.get("group_key")
+        if group_key == RULES_UNKNOWN_GROUP:
+            return self.rules_unknown_message(event)
         if group_key == DISK_GROUP:
             return self.disk_message(event)
         return self.pipeline_message(event)
@@ -1108,6 +1149,26 @@ class AlertEngine:
         except ValueError:
             return {}
         return detail if isinstance(detail, dict) else {}
+
+    def rules_unknown_message(self, event: dict[str, Any]) -> Message:
+        detail = self._detail(event)
+        firing = event["state"] == "firing"
+        rules = [r for r in detail.get("rules") or [] if isinstance(r, dict)]
+        count = int(detail.get("count") or len(rules))
+        title = (f"FIRING · {count} alert rule{'s' if count != 1 else ''} cannot be evaluated" if firing
+                 else "RESOLVED · every alert rule is evaluated again")
+        lines = []
+        if firing:
+            lines.append("These rules report unknown instead of firing or resolving:")
+            lines += [f"- {_inline(r.get('name'), 80, code=False)}: {_inline(r.get('reason'), 120, code=False)}"
+                      for r in rules]
+            if count > len(rules):
+                lines.append(f"- … and {count - len(rules)} more")
+        url = f"{self._public_url}/?tab=alerts" if self._public_url else None
+        data = {"rule": {"id": None, "name": RULES_UNKNOWN_GROUP}, "group": None, "value": count, "threshold": None,
+                "window": None, "state": event["state"], "url": url, "labels": {}, "templates": [],
+                "rules": rules}
+        return Message(title=title, lines=lines, links=[("Alerts", url)] if url else [], data=data)
 
     def disk_message(self, event: dict[str, Any]) -> Message:
         detail = self._detail(event)

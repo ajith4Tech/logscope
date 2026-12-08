@@ -1,7 +1,7 @@
 """Scalability hardening: message templates stored at ingest and counted per
 hour (message_frequency without a Python call per row), the behavioral
-detector's IP matching without a regex per (anomaly, IP), and size-based
-pruning with the disk_space alert."""
+detector's IP matching without a regex per (anomaly, IP), size-based pruning
+with the disk_space alert, and the rules_unknown alert."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from test_insights import make_job  # noqa: E402
 
 from webapp.api import behavioral as behavioral_mod  # noqa: E402
 from webapp.api import insights as insights_mod  # noqa: E402
-from webapp.api.alerts import DISK_GROUP  # noqa: E402
+from webapp.api.alerts import DISK_GROUP, RULE_UNKNOWN_EVALS, RULES_UNKNOWN_GROUP  # noqa: E402
 from webapp.api.behavioral import BehavioralDetector  # noqa: E402
 from webapp.api.config import load_app_config, parse_size  # noqa: E402
 from webapp.api.insights import AnomalyStore, InsightsDetector, message_template  # noqa: E402
@@ -458,3 +458,65 @@ def test_max_db_size_budget_prunes_even_on_an_empty_disk(tmp_path, monkeypatch):
     state = app.disk_state()
     assert state["alert"] and state["pruned_records"] > 0
     assert app.storage.space_usage()["db_live_bytes"] < live
+
+
+# -- 4. rules that cannot be evaluated ---------------------------------------------------
+
+
+def test_a_rule_unknown_for_its_own_reason_raises_rules_unknown(tmp_path, monkeypatch):
+    app = _app(tmp_path)
+    slow = _rule(app, name="slow rule")
+    fine = _rule(app, name="fine rule")
+    real = app.storage.alert_metric
+    broken = {"slow": "timeout"}
+
+    def metric(params, **kwargs):
+        if broken.get("slow") and params.get("namespace") == "payments" and metric.rule == slow["id"]:
+            raise TimeoutError() if broken["slow"] == "timeout" else sqlite3.OperationalError("disk I/O error")
+        return real(params, **kwargs)
+
+    evaluate = app.alerts.evaluate
+
+    def tracking(rule, at, now):
+        metric.rule = rule["id"]
+        return evaluate(rule, at, now)
+
+    monkeypatch.setattr(app.storage, "alert_metric", metric)
+    monkeypatch.setattr(app.alerts, "evaluate", tracking)
+
+    _advance(app, 60)  # one unknown evaluation is not an alert
+    assert app.alerts.unknown_rules() == [] and not app.alerts.meta_firing(RULES_UNKNOWN_GROUP)
+    for _ in range(RULE_UNKNOWN_EVALS - 1):
+        _advance(app, 60)
+    unknown = app.alerts.unknown_rules()
+    assert [r["name"] for r in unknown] == ["slow rule"] and "longer than" in unknown[0]["reason"]
+    assert app.alerts.meta_firing(RULES_UNKNOWN_GROUP)
+    assert app.alerts.rule_status(app.alert_rules.get(fine["id"]))["state"] != "unknown"
+
+    broken["slow"] = "error"  # a failing count no longer stops the other rules
+    _advance(app, 60)
+    assert "OperationalError" in app.alerts.unknown_rules()[0]["reason"]
+    assert app.alerts.rule_status(app.alert_rules.get(fine["id"]))["last_eval_at"] is not None
+
+    broken["slow"] = None
+    _advance(app, 60)
+    assert not app.alerts.meta_firing(RULES_UNKNOWN_GROUP)
+    events = sqlite3.connect(tmp_path / "state" / "state.sqlite").execute(
+        "SELECT state, detail FROM alert_events WHERE rule_id IS NULL AND group_key = ? ORDER BY id",
+        (RULES_UNKNOWN_GROUP,)).fetchall()
+    assert [e[0] for e in events] == ["firing", "resolved"]
+    message = app.alerts.meta_message({"group_key": RULES_UNKNOWN_GROUP, "state": "firing", "detail": events[0][1]})
+    assert message.title == "FIRING · 1 alert rule cannot be evaluated" and "slow rule" in "\n".join(message.lines)
+    # Rebuilt after a restart like pipeline_stale.
+    app.alerts.rebuild()
+    assert not app.alerts.meta_firing(RULES_UNKNOWN_GROUP)
+
+
+def test_pipeline_unknowns_are_not_rules_unknown(tmp_path):
+    app = _app(tmp_path)
+    _rule(app, op="<", threshold=1)
+    for _ in range(4):  # nothing listed any more: the pipeline goes stale
+        app.clock.t += timedelta(seconds=1200)
+        app.alerts.tick()
+    assert app.alerts.pipeline_firing()
+    assert app.alerts.unknown_rules() == [] and not app.alerts.meta_firing(RULES_UNKNOWN_GROUP)
