@@ -877,3 +877,202 @@ def test_future_dated_records_are_counted_not_evaluated(store):
     assert job.status()["future_dated_records"] == 1                        # beyond the 5-minute tolerance
     assert all(a["evidence"]["current_count"] >= 0 for a in store.query_anomalies({}, limit=10)["items"])
     assert counts["anomalies_created"] == 0
+
+
+# --- Catch-up of late event-hours and the hours-with-data baseline divisor ----
+
+def _watermark(job, at):
+    """Wire a movable ingest watermark into the job (as the web app does)."""
+    box = {"at": at}
+    job.complete_until = lambda now: box["at"]
+    return box
+
+
+def _marks(store):
+    return {int(r[0]): r[1] for r in store._conn.execute("SELECT hour_epoch, via FROM insights_evaluated_hours")}
+
+
+def test_late_hour_is_caught_up_after_its_live_window_closed(store):
+    """Rows for an hour that the live windows have long moved past (a backfill,
+    a suspended host) are evaluated once the watermark passes that hour."""
+    job = make_job(store, spike_min_count=10, catchup_hours_per_tick=500)
+    late = HOUR_START - timedelta(hours=5)
+    _bulk(store._conn, _hourly(BASELINE_START, 24 * 7 - 5, 1))                  # 1/hour up to `late`
+    mark = _watermark(job, late)                                                 # ingest is behind
+    first = job.run_once(NOW)
+    assert first["anomalies_created"] == 0 and late.timestamp() not in _marks(store)
+
+    # The late hour's records land 5 hours after it ended, then ingest catches up.
+    _bulk(store._conn, [(_iso(late + timedelta(minutes=m)), "app", "error", "late burst") for m in range(30)])
+    mark["at"] = HOUR_START
+    # The live windows (previous + current hour) never look at `late`.
+    assert all(a["evidence"]["window_start"] != _iso(late) for a in job.detector.detect_error_spikes(NOW))
+    counts = job.run_once(NOW + timedelta(minutes=5))
+    # An error spike, and (30 rows of a never-seen template) a message_frequency one.
+    assert counts["anomalies_created"] == 2 and counts["catchup_hours"] >= 1
+    assert {a["type"] for a in store.query_anomalies({}, limit=10)["items"]} == {"error_rate_spike", "message_frequency"}
+    [anomaly] = store.query_anomalies({"type": "error_rate_spike"}, limit=10)["items"]
+    ev = anomaly["evidence"]
+    assert ev["window_start"] == _iso(late) and ev["window_complete"] is True
+    assert ev["current_count"] == 30 and ev["evaluated_late"] is True
+    assert _marks(store)[int(late.timestamp())] == "catchup"
+    assert job.status()["catchup_pending_hours"] == 0
+
+
+def test_caught_up_hour_is_never_evaluated_twice(store):
+    job = make_job(store, spike_min_count=10, catchup_hours_per_tick=500)
+    late = HOUR_START - timedelta(hours=5)
+    _bulk(store._conn, _hourly(BASELINE_START, 24 * 7 - 5, 1))
+    _bulk(store._conn, [(_iso(late + timedelta(minutes=m)), "app", "error", "late burst") for m in range(30)])
+    _watermark(job, HOUR_START)
+    assert job.run_once(NOW)["anomalies_created"] == 2                         # error spike + message_frequency
+    before_all = {a["id"]: a["updated_at"] for a in store.query_anomalies({}, limit=10)["items"]}
+    [before] = store.query_anomalies({"type": "error_rate_spike"}, limit=10)["items"]
+
+    # More rows for the same, already final hour: not re-read on later runs...
+    _bulk(store._conn, [(_iso(late + timedelta(minutes=40 + m)), "app", "error", "straggler") for m in range(15)])
+    again = job.run_once(NOW + timedelta(minutes=5))
+    assert again["catchup_hours"] == 0
+    assert again["anomalies_updated"] == again["anomalies_recurred"] == again["anomalies_created"] == 0
+    # ...nor after a restart: the marks are durable, not in memory.
+    restarted = make_job(store, spike_min_count=10, catchup_hours_per_tick=500)
+    _watermark(restarted, HOUR_START)
+    after_restart = restarted.run_once(NOW + timedelta(minutes=10))
+    assert after_restart["catchup_hours"] == 0 and after_restart["anomalies_updated"] == 0
+    [after] = store.query_anomalies({"type": "error_rate_spike"}, limit=10)["items"]
+    assert after["id"] == before["id"] and after["evidence"]["current_count"] == 30
+    assert after["updated_at"] == before["updated_at"]
+    assert {a["id"]: a["updated_at"] for a in store.query_anomalies({}, limit=10)["items"]} == before_all
+
+
+def test_live_previous_hour_is_final_once_the_watermark_passes_it(store):
+    job = make_job(store, spike_min_count=10)
+    prev = HOUR_START - timedelta(hours=1)
+    _bulk(store._conn, _hourly(BASELINE_START, 24 * 7 - 1, 1))
+    _bulk(store._conn, [(_iso(prev + timedelta(minutes=m)), "app", "error", "x") for m in range(20)])
+    mark = _watermark(job, prev + timedelta(minutes=30))                         # prev hour not complete
+    assert job.run_once(NOW)["anomalies_created"] == 1
+    assert int(prev.timestamp()) not in _marks(store)                            # re-checked next run
+    mark["at"] = HOUR_START
+    job.run_once(NOW + timedelta(minutes=5))
+    assert _marks(store)[int(prev.timestamp())] == "live"
+    # Unknown watermark (None): nothing becomes final and catch-up waits.
+    mark["at"] = None
+    assert job.run_once(NOW + timedelta(minutes=10))["catchup_hours"] == 0
+
+
+def test_catch_up_is_bounded_per_run_and_drains_oldest_first(store):
+    job = make_job(store, catchup_hours_per_tick=5)
+    _history_marker(store._conn)                                                 # history >= min_baseline_hours
+    backlog_start = HOUR_START - timedelta(hours=30)
+    _bulk(store._conn, _hourly(backlog_start, 20, 2, severity="info"))           # 20 never-evaluated hours
+    _watermark(job, HOUR_START)
+    seen = []
+    for i in range(4):
+        counts = job.run_once(NOW + timedelta(minutes=5 * i))
+        assert counts["catchup_hours"] == 5
+        assert job.status()["catchup_pending_hours"] == 15 - 5 * i
+        seen.append(sorted(h for h, via in _marks(store).items() if via == "catchup"))
+    assert seen[0] == [int((backlog_start + timedelta(hours=h)).timestamp()) for h in range(5)]  # oldest first
+    assert job.run_once(NOW + timedelta(minutes=30))["catchup_hours"] == 0
+    assert len([v for v in _marks(store).values() if v == "catchup"]) == 20
+
+
+def test_baseline_divides_by_hours_with_data_not_the_full_window(store):
+    """A week-long baseline window holding only 24 hours of data (the host was
+    off the rest of the time) at 10 errors/hour: the expected count is 10/hour,
+    not 240/168 = 1.4/hour. 25 errors is not a 3x spike; 35 is."""
+    job = make_job(store, spike_min_count=10, spike_multiplier=3.0)
+    window = HOUR_START - timedelta(hours=1)                                     # previous, complete hour
+    _bulk(store._conn, _hourly(window - timedelta(days=7), 24, 10))              # 24 hours with data
+    _bulk(store._conn, _hourly(window, 1, 25, message="burst"))
+    at = HOUR_START + timedelta(minutes=10)                                      # open hour too young
+    assert job.detector.detect_error_spikes(at) == []                           # 25 < 3 x 10
+    _bulk(store._conn, _hourly(window, 1, 10, message="burst2"))                 # 35 >= 30
+    [spike] = job.detector.detect_error_spikes(at)
+    ev = spike["evidence"]
+    assert ev["baseline_hours"] == 168.0 and ev["baseline_hours_with_data"] == 24
+    assert ev["baseline_divisor_hours"] == 24.0
+    assert ev["baseline_avg_per_hour"] == 10.0 and ev["expected_count"] == 10.0
+    assert ev["current_count"] == 35
+
+
+def test_baseline_divisor_scales_with_hours_with_data(store):
+    """Same baseline count, more hours holding data -> lower expected count."""
+    job = make_job(store, spike_min_count=1, spike_multiplier=1.0)
+    window = HOUR_START - timedelta(hours=1)
+    _bulk(store._conn, _hourly(window - timedelta(days=7), 48, 5))               # 240 errors over 48 hours
+    _bulk(store._conn, _hourly(window, 1, 6, message="now"))
+    [spike] = job.detector.detect_error_spikes(HOUR_START + timedelta(minutes=10))
+    ev = spike["evidence"]
+    assert ev["baseline_hours_with_data"] == 48 and ev["expected_count"] == 5.0  # 240 / 48, not 240 / 168
+
+
+def test_catch_up_stops_at_its_time_budget_but_always_progresses(store):
+    job = make_job(store, catchup_hours_per_tick=50, catchup_budget_secs=0)
+    _history_marker(store._conn)
+    _bulk(store._conn, _hourly(HOUR_START - timedelta(hours=30), 6, 2, severity="info"))
+    _watermark(job, HOUR_START)
+    for left in (5, 4, 3, 2, 1, 0):                                              # budget spent: one hour per run
+        assert job.run_once(NOW)["catchup_hours"] == 1
+        assert job.status()["catchup_pending_hours"] == left
+
+
+# --- new_falco_rule ignores Falco's own start-up / lifecycle output ------------
+
+def _falco_rows(conn, rows):
+    """rows: (timestamp, container, message) in the Falco pod's security stream."""
+    conn.executemany(
+        """
+        INSERT INTO records (timestamp, ts_epoch, severity_bucket, scope, namespace, pod, container,
+                             message, raw_line, source_key, source_etag, line_number, is_falco)
+        VALUES (?, ?, 'warning', 'security', 'falco', 'falco-abcde', ?, ?, ?, ?, 'e', 1, 1)
+        """,
+        [(ts, to_epoch(ts), container, msg, f"{ts} - falco - falco-abcde/{container} - {msg}", f"falco/{next(_seq)}")
+         for ts, container, msg in rows],
+    )
+    conn.commit()
+
+
+def test_new_falco_rule_ignores_falco_startup_but_still_flags_real_rules(store):
+    """All of these lines are new to the baseline; only real rule events (and
+    Falco's own health warnings) are new_falco_rule anomalies."""
+    job = make_job(store)
+    _history_marker(store._conn)                                               # history, empty Falco baseline
+    prev = HOUR_START - timedelta(hours=1)
+    at = lambda m: _iso(prev + timedelta(minutes=m))                           # noqa: E731
+    _falco_rows(store._conn, [
+        # Real Falco rule events from the engine container: must fire.
+        (at(1), "falco", "Drop and execute new binary in container: 13:12:07.593815703: Critical Executing binary "
+                         "not part of base image | proc_exe=/tmp/x proc_sname=sh"),
+        (at(2), "falco", "Run shell untrusted: 13:14:01.000000001: Notice Shell spawned by untrusted binary "
+                         "| proc_exe=/bin/sh"),
+        # Engine health (Falco went blind): kept.
+        (at(3), "falco", "Falco internal: syscall event drop. 291776 system calls dropped in last second."),
+        # Falco's own start-up / lifecycle output: must not fire.
+        (at(4), "falco", "Mon Nov 23 06:26:27 2026: Falco version: 0.44.1 (x86_64) "
+                         "Mon Nov 23 06:26:27 2026: Falco initialized with configuration files:"),
+        (at(5), "falco-driver-loader", "2026-11-23 06:23:09 INFO  Running falcoctl driver install"),
+        (at(6), "falco-driver-loader", "* Setting up /usr/src links from host"),
+        (at(7), "falcoctl-artifact-install", "Pulling layer 213c9bb20108"),
+        (at(8), "falcoctl-artifact-install", "Artifact successfully installed"),
+        (at(9), "falcoctl-artifact-follow", "Starting follower"),
+    ])
+    found = job.detector.detect_new_falco_rules(HOUR_START + timedelta(minutes=10))
+    keys = sorted(a["rule_key"] for a in found)
+    assert keys == [
+        "Drop and execute new binary in container: Critical Executing binary not part of base image",
+        "Falco internal: syscall event drop. 291776 system calls dropped in last second.",
+        "Run shell untrusted: Notice Shell spawned by untrusted binary",
+    ]
+    assert {a["type"] for a in found} == {"new_falco_rule"}
+    # The same through a full run: the start-up lines never become anomaly rows.
+    job.run_once(HOUR_START + timedelta(minutes=10))
+    stored = store.query_anomalies({"type": "new_falco_rule"}, limit=50)["items"]
+    assert sorted(a["rule_key"] for a in stored) == keys
+    # A lifecycle-shaped message from the engine container that is not the
+    # start-up banner is not hidden (the filter is the banner, not "any date").
+    _falco_rows(store._conn, [(_iso(HOUR_START + timedelta(minutes=20)), "falco",
+                               'Mon Nov 23 10:36:34 2026: "stdout" output timeout, all output channels are blocked')])
+    later = job.detector.detect_new_falco_rules(HOUR_START + timedelta(minutes=30))
+    assert any("output timeout" in a["rule_key"] for a in later)

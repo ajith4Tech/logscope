@@ -51,6 +51,14 @@ DEFAULT_INSIGHTS = {
     # Below it the baseline is "insufficient" rather than 0, so a first-ever
     # burst is not treated as an infinite spike.
     "min_baseline_samples": 5,
+    # Complete event-hours (ingest watermark past their end) that were never
+    # evaluated -- backfill, a suspended host, ingest lag -- are caught up
+    # oldest first, at most this many per detection run. 0 disables catch-up.
+    "catchup_hours_per_tick": 24,
+    # ...and catch-up stops starting new hours once a run has spent this many
+    # seconds on it (at least one hour per run), so a busy backlog never holds
+    # the detection loop for long.
+    "catchup_budget_secs": 20,
 }
 
 DEFAULT_AI = {
@@ -216,6 +224,9 @@ class InsightsConfig:
     # See DEFAULT_INSIGHTS.
     cold_start_grace_s: float = 600
     min_baseline_samples: int = 5
+    # See DEFAULT_INSIGHTS.
+    catchup_hours_per_tick: int = 24
+    catchup_budget_secs: float = 20
 
 
 @dataclass(frozen=True)
@@ -480,6 +491,7 @@ def load_app_config(config_path: Path) -> AppConfig:
         ("backend", "retention_days", retention_days, 0),
         ("insights", "detect_interval_secs", insights["detect_interval_secs"], 10),
         ("insights", "baseline_window_days", insights["baseline_window_days"], 1),
+        ("insights", "catchup_hours_per_tick", insights["catchup_hours_per_tick"], 0),
         ("ai", "max_anomalies_per_tick", ai["max_anomalies_per_tick"], 0),
     ):
         if int(value) < minimum:
@@ -584,6 +596,8 @@ def load_app_config(config_path: Path) -> AppConfig:
             min_partial_window_minutes=float(insights["min_partial_window_minutes"]),
             cold_start_grace_s=float(insights["cold_start_grace_s"]),
             min_baseline_samples=int(insights["min_baseline_samples"]),
+            catchup_hours_per_tick=int(insights["catchup_hours_per_tick"]),
+            catchup_budget_secs=float(insights["catchup_budget_secs"]),
         ),
         ai=AiConfig(
             provider=str(ai.get("provider", "openrouter")),

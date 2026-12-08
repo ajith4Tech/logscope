@@ -50,6 +50,22 @@ _FALCO_EVENT_TIME_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}\.\d+:\s*")
 _FALCO_NS_RE = re.compile(r"\bk8s\.ns(?:\.name)?=([a-z0-9][a-z0-9-]*)")
 _FALCO_POD_RE = re.compile(r"\bk8s\.pod(?:\.name)?=([a-z0-9][a-z0-9.-]*)")
 
+# Falco's own start-up/lifecycle output, which is never a rule event and so is
+# not a "new Falco rule": the Falco pod's init/sidecar containers (kernel
+# driver install, rules-artifact install and follow; Falco rule alerts come
+# only from the engine container) and the engine's start-up banner
+# ("Mon Nov 23 06:26:27 2026: Falco version: ..."). Engine health lines
+# (syscall event drops, blocked outputs) are kept: they mean Falco went blind.
+_FALCO_LIFECYCLE_CONTAINERS = ("falco-driver-loader", "falcoctl-artifact-install", "falcoctl-artifact-follow")
+_FALCO_STARTUP_BANNER_GLOB = (
+    "[A-Z][a-z][a-z] [A-Z][a-z][a-z] [0-9 ][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] [0-9][0-9][0-9][0-9]: Falco version: *"
+)
+_FALCO_RULE_EVENTS_SQL = (
+    " AND scope='security'"
+    f" AND container NOT IN ({', '.join(repr(c) for c in _FALCO_LIFECYCLE_CONTAINERS)})"
+    f" AND message NOT GLOB '{_FALCO_STARTUP_BANNER_GLOB}'"
+)
+
 
 def rule_key_of(message: str) -> str:
     text = str(message or "")
@@ -172,6 +188,18 @@ class AnomalyStore:
                 cur.execute("ALTER TABLE anomalies ADD COLUMN attack_confidence TEXT")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_anomalies_attack ON anomalies(attack_type) "
                         "WHERE attack_type IS NOT NULL")
+            # Event-hours (epoch of the hour start) that were evaluated once the
+            # ingest watermark had passed their end: final, never evaluated again.
+            # Hours missing here that hold records are caught up (InsightsJob).
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS insights_evaluated_hours (
+                    hour_epoch INTEGER PRIMARY KEY,
+                    evaluated_at TEXT NOT NULL,
+                    via TEXT NOT NULL
+                )
+                """
+            )
             # Regenerate existing cached AI summaries that lack structured steps
             cur.execute(
                 "UPDATE anomalies SET ai_summarized_at = NULL "
@@ -284,6 +312,30 @@ class AnomalyStore:
                 outcome = "updated"
             self._conn.commit()
             return anomaly_id, outcome
+
+    def evaluated_hours(self, hour_epochs: list[int]) -> set[int]:
+        """The given hour starts that are already final (see mark_hours_evaluated)."""
+        if not hour_epochs:
+            return set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT hour_epoch FROM insights_evaluated_hours WHERE hour_epoch IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted({int(h) for h in hour_epochs})),),
+            ).fetchall()
+        return {int(r[0]) for r in rows}
+
+    @_write
+    def mark_hours_evaluated(self, hour_epochs: list[int], via: str) -> None:
+        """Record complete event-hours as evaluated ("live" or "catchup").
+        INSERT OR IGNORE: a mark is never moved or repeated."""
+        if not hour_epochs:
+            return
+        now = _utc_now_iso()
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO insights_evaluated_hours (hour_epoch, evaluated_at, via) VALUES (?, ?, ?)",
+            [(int(h), now, via) for h in hour_epochs],
+        )
+        self._conn.commit()
 
     @_write
     def record_ai_failure(self, anomaly_id: int, error: str) -> None:
@@ -494,6 +546,7 @@ class _Window:
     hour_end: datetime       # the hour's nominal end (reported as window_end)
     partial: bool
     baseline_start: datetime  # max(start - baseline window, first stored record)
+    catchup: bool = False     # a complete past hour evaluated late (catch-up pass)
 
     @property
     def hours(self) -> float:
@@ -515,11 +568,15 @@ class InsightsDetector:
       * the current hour, once `min_partial_window_minutes` of it have passed.
     Both use one rule: the expected count is the baseline's per-hour average
     times the hours actually observed, so a 20-minute window is compared with
-    20 minutes' worth of baseline, not with a full hour.
+    20 minutes' worth of baseline, not with a full hour. Complete hours whose
+    records arrived after these windows moved on (backfill, a suspended host,
+    ingest lag) are evaluated by InsightsJob's catch-up pass
+    (catchup_windows), with the same rules.
 
-    The baseline average divides by the history that actually exists (from
-    the first stored record), not by the configured window, so a young install
-    is not compared with a baseline diluted by days that were never collected.
+    The baseline starts no earlier than the first stored record, and its
+    per-hour average divides by the baseline hours that hold data, not by the
+    configured window, so neither a young install nor a collection gap
+    dilutes the baseline with hours that were never collected.
     With less than `min_baseline_hours` of history no anomaly is raised
     ("learning"); `history_hours` and `learning` report this.
 
@@ -584,10 +641,7 @@ class InsightsDetector:
         history_hours / learning."""
         now = now.astimezone(timezone.utc).replace(microsecond=0)
         hour_start = now.replace(minute=0, second=0)
-        span = timedelta(days=self.cfg.baseline_window_days)
-        min_history = min(
-            timedelta(hours=max(1.0, float(self.cfg.min_baseline_hours))), span
-        )
+        span, min_history = self._spans()
         first = self._first_record_time()
         self._rollup = self.use_rollup and self._rollup_complete()
         self.history_hours = (
@@ -603,6 +657,44 @@ class InsightsDetector:
             windows.append(_Window(start, end, hour_end, partial, max(start - span, first)))
         self.learning = not windows
         return windows
+
+    def _spans(self) -> tuple[timedelta, timedelta]:
+        """(baseline window, history needed before a window is evaluated)."""
+        span = timedelta(days=self.cfg.baseline_window_days)
+        return span, min(timedelta(hours=max(1.0, float(self.cfg.min_baseline_hours))), span)
+
+    def catchup_windows(self, complete_until: datetime, *, exclude: set[int], limit: int) -> tuple[list[_Window], int]:
+        """Complete event-hours that hold records but were never evaluated
+        (no insights_evaluated_hours mark), oldest first: at most `limit`
+        windows, plus how many such hours are pending in total. An hour is
+        complete when it ends at or before `complete_until` (the ingest
+        watermark); hours with too little history before them (as in
+        _windows) and the hour starts in `exclude` are left out."""
+        first = self._first_record_time()
+        if first is None or limit <= 0:
+            return [], 0
+        span, min_history = self._spans()
+        # Eligible hour starts H: H - first >= min_history and H + 1h <= complete_until.
+        lo = math.ceil((first + min_history).timestamp() / 3600) * 3600
+        hi = math.floor(complete_until.timestamp() / 3600) * 3600
+        if lo >= hi:
+            return [], 0
+        if self._rollup_complete():
+            hours_sql = "SELECT DISTINCT hour_epoch AS h FROM counts_hourly WHERE hour_epoch >= ? AND hour_epoch < ?"
+        else:
+            hours_sql = ("SELECT DISTINCT CAST(ts_epoch / 3600 AS INTEGER) * 3600 AS h FROM records "
+                         "WHERE ts_epoch >= ? AND ts_epoch < ?")
+        rows = self._query(
+            f"SELECT h FROM ({hours_sql}) WHERE h NOT IN (SELECT hour_epoch FROM insights_evaluated_hours) ORDER BY h",
+            (lo, hi),
+        )
+        pending = [int(r[0]) for r in rows if int(r[0]) not in exclude]
+        windows = []
+        for h in pending[:limit]:
+            start = datetime.fromtimestamp(h, timezone.utc)
+            end = start + timedelta(hours=1)
+            windows.append(_Window(start, end, end, False, max(start - span, first), catchup=True))
+        return windows, len(pending)
 
     @staticmethod
     def _slices(lo: datetime, hi: datetime) -> list[tuple[float, float]]:
@@ -699,7 +791,7 @@ class InsightsDetector:
         previous-hour and current-hour windows: their baselines differ only by
         one hour at each end, and the newer one's extra hour is exactly the
         previous window's observation."""
-        if len(windows) == 2:
+        if len(windows) == 2 and windows[0].hour_end == windows[1].start:
             prev, cur = windows
             core = self._counts(cur.baseline_start, prev.start, keys, where, args)
             head = self._counts(prev.baseline_start, cur.baseline_start, keys, where, args)
@@ -739,7 +831,8 @@ class InsightsDetector:
             hour += timedelta(hours=1)
         return found
 
-    def _evidence(self, window: _Window, count: int, samples: list, **extra: Any) -> dict[str, Any]:
+    def _evidence(self, window: _Window, count: int, samples: list, *, hours_with_data: int | None = None,
+                  **extra: Any) -> dict[str, Any]:
         sample_messages: list[str] = []
         for r in samples:
             try:
@@ -759,13 +852,18 @@ class InsightsDetector:
             "current_count": count,
             "baseline_window_days": self.cfg.baseline_window_days,
             "baseline_hours": round(window.baseline_hours, 1),
-            # Hours of the baseline that hold any data at all; empty hours are
-            # averaged in as zero, so a gap here can make normal volume look
-            # like a spike.
-            "baseline_hours_with_data": self._hours_with_data(window.baseline_start, window.start),
+            # Hours of the baseline that hold any data at all (of any
+            # namespace). Rate detectors average over these hours only, so an
+            # ingestion gap (host off, outage) does not dilute the baseline.
+            "baseline_hours_with_data": (
+                hours_with_data if hours_with_data is not None
+                else self._hours_with_data(window.baseline_start, window.start)
+            ),
             "sample_timestamps": [r["timestamp"] for r in samples[: self.cfg.sample_timestamps_max]],
             "sample_messages": sample_messages,
         }
+        if window.catchup:
+            evidence["evaluated_late"] = True  # found by the catch-up pass, not live
         evidence.update(extra)
         return evidence
 
@@ -788,6 +886,7 @@ class InsightsDetector:
         baseline_filter: Callable[[set[tuple]], tuple[str, tuple]],
         cold_start: bool = False,
         require_baseline: bool = False,
+        windows: list[_Window] | None = None,
     ) -> list[dict[str, Any]]:
         """Shared rule for error spikes and message frequency: a group is
         anomalous when its count in the window reaches `min_count` and is at
@@ -802,8 +901,14 @@ class InsightsDetector:
         frequency floor is exactly what it must catch. With `cold_start`, a flag
         raised while the namespace/pod is still inside its cold-start grace is
         kept but marked suppressed, so a container's own start-up is recorded,
-        not alerted."""
-        windows = self._windows(now)
+        not alerted.
+
+        The baseline's per-hour average divides by the baseline hours that hold
+        data (of any namespace), not by its full length: hours when nothing was
+        collected (host suspended, ingest down) are absent, not quiet, and
+        averaging them in as zero would make normal volume look like a spike."""
+        if windows is None:
+            windows = self._windows(now)
         if not windows:
             return []
         observed = self._observed(windows, keys, where)
@@ -815,13 +920,19 @@ class InsightsDetector:
 
         found: dict[tuple, dict[str, Any]] = {}
         for window, counts, baseline in zip(windows, observed, baselines, strict=True):
+            hours_with_data: int | None = None
             for key, count in counts.items():
                 if key not in candidates:
                     continue
                 baseline_count = baseline.get(key, 0)
                 if require_baseline and baseline_count < self.cfg.min_baseline_samples:
                     continue  # insufficient baseline: not an "infinite" spike
-                avg = baseline_count / max(window.baseline_hours, 1e-9)
+                if hours_with_data is None:
+                    hours_with_data = self._hours_with_data(window.baseline_start, window.start)
+                # Never above the baseline's length (a partial first hour counts
+                # as an hour with data) and at least one hour.
+                divisor = min(max(hours_with_data, 1), max(window.baseline_hours, 1e-9))
+                avg = baseline_count / divisor
                 expected = avg * window.hours
                 if not is_spike(count, expected, multiplier, min_count):
                     continue
@@ -835,6 +946,8 @@ class InsightsDetector:
                     "severity": severity,
                     "evidence": self._evidence(
                         window, count, self._samples(window, sample_where, sample_args),
+                        hours_with_data=hours_with_data,
+                        baseline_divisor_hours=round(divisor, 1),
                         baseline_avg_per_hour=round(avg, 3),
                         expected_count=round(expected, 3),
                         multiplier=multiplier,
@@ -845,7 +958,8 @@ class InsightsDetector:
                 found[key] = anomaly
         return list(found.values())
 
-    def detect_error_spikes(self, now: datetime, *, per_pod: bool = False) -> list[dict[str, Any]]:
+    def detect_error_spikes(self, now: datetime, *, per_pod: bool = False,
+                            windows: list[_Window] | None = None) -> list[dict[str, Any]]:
         error_only = " AND severity_bucket='error'"
         return self._rate_anomalies(
             now,
@@ -864,9 +978,10 @@ class InsightsDetector:
             ),
             cold_start=True,
             require_baseline=True,
+            windows=windows,
         )
 
-    def detect_message_frequency(self, now: datetime) -> list[dict[str, Any]]:
+    def detect_message_frequency(self, now: datetime, *, windows: list[_Window] | None = None) -> list[dict[str, Any]]:
         # Group on the normalized template (not raw text), scoped by
         # namespace/pod/container and severity bucket, so lines that differ
         # only in variable parts (IPs, timestamps, numbers) collapse into one
@@ -889,18 +1004,21 @@ class InsightsDetector:
                 self._in_list("namespace") + self._in_list(template),
                 (json.dumps(sorted({k[0] for k in keys})), json.dumps(sorted({k[4] for k in keys}))),
             ),
+            windows=windows,
         )
 
-    def detect_new_falco_rules(self, now: datetime) -> list[dict[str, Any]]:
+    def detect_new_falco_rules(self, now: datetime, *, windows: list[_Window] | None = None) -> list[dict[str, Any]]:
         """Falco rules firing in a window that did not fire in the baseline
         before it (at most baseline_window_days; less on a young install). The
         look-back is bounded so the cost does not grow with the cache's
-        retention period."""
-        windows = self._windows(now)
+        retention period. Falco's own start-up/lifecycle output is not a rule
+        event and is left out (_FALCO_RULE_EVENTS_SQL)."""
+        if windows is None:
+            windows = self._windows(now)
         if not windows:
             return []
         rule_key = f"{_RULE_KEY_SQL_FUNCTION}(message)"
-        security = " AND scope='security'"
+        security = _FALCO_RULE_EVENTS_SQL
         observed = self._observed(windows, (rule_key,), security)
         candidates = sorted({key[0] for counts in observed for key in counts})
         if not candidates:
@@ -940,14 +1058,15 @@ class InsightsDetector:
                 found[key] = anomaly
         return list(found.values())
 
-    def detect_severity_shift(self, now: datetime) -> list[dict[str, Any]]:
+    def detect_severity_shift(self, now: datetime, *, windows: list[_Window] | None = None) -> list[dict[str, Any]]:
         """A namespace's share of lines in one severity bucket in the window
         versus that same namespace's share over its baseline. Both shares use
         the namespace's own total, so busy namespaces cannot dilute the
         baseline of quiet ones. A namespace with no baseline lines has nothing
         to shift from and is skipped (new error activity is the error-spike
         detector's job). Shares are ratios, so partial windows need no scaling."""
-        windows = self._windows(now)
+        if windows is None:
+            windows = self._windows(now)
         if not windows:
             return []
         keys = ("namespace", "severity_bucket")
@@ -995,11 +1114,15 @@ class InsightsDetector:
         row = self._query("SELECT COUNT(*) FROM records WHERE ts_epoch > ?", ((now + tolerance).timestamp(),))
         return int(row[0][0]) if row else 0
 
-    def detect_all(self, now: datetime) -> list[dict[str, Any]]:
-        anomalies = list(self.detect_new_falco_rules(now))
-        anomalies.extend(self.detect_error_spikes(now, per_pod=self.cfg.detect_per_pod))
-        anomalies.extend(self.detect_message_frequency(now))
-        anomalies.extend(self.detect_severity_shift(now))
+    def detect_all(self, now: datetime, windows: list[_Window] | None = None) -> list[dict[str, Any]]:
+        """Every detector over `windows` (default: _windows(now), the live
+        previous and current hour)."""
+        if windows is None:
+            windows = self._windows(now)
+        anomalies = list(self.detect_new_falco_rules(now, windows=windows))
+        anomalies.extend(self.detect_error_spikes(now, per_pod=self.cfg.detect_per_pod, windows=windows))
+        anomalies.extend(self.detect_message_frequency(now, windows=windows))
+        anomalies.extend(self.detect_severity_shift(now, windows=windows))
         return anomalies
 
 
@@ -1029,6 +1152,11 @@ class InsightsJob:
         # the same cadence; its failure never fails detection.
         self.correlator = correlator
         self.detector = InsightsDetector(records_conn, cfg.insights)
+        # Ingest watermark (now -> event time data is complete up to, or None),
+        # set by the web app; None here: an hour is final one hour after it ends.
+        self.complete_until: Callable[[datetime], datetime | None] | None = None
+        # Complete, never-evaluated past hours still waiting for catch-up.
+        self.catchup_pending_hours = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self.last_run_at: str | None = None
@@ -1075,6 +1203,8 @@ class InsightsJob:
             "learning": self.detector.learning,
             # Records timestamped more than 5 minutes ahead of the clock.
             "future_dated_records": self.future_dated_records,
+            # Past event-hours still to be evaluated by the catch-up pass.
+            "catchup_pending_hours": self.catchup_pending_hours,
             "history_hours": self.detector.history_hours,
             # Hours of history needed before rate-based detectors fire.
             "min_baseline_hours": min(
@@ -1119,11 +1249,65 @@ class InsightsJob:
         self.consecutive_failures = 0
         return counts
 
+    def _complete_at(self, now: datetime) -> datetime | None:
+        """Event time up to which data is complete: the ingest watermark when
+        wired (web app), else one hour before `now` (an hour is final once
+        the following hour, which re-checks it live, has also passed). None
+        (watermark unknown, or reading it failed): nothing is final yet."""
+        if self.complete_until is None:
+            return now - timedelta(hours=1)
+        try:
+            return self.complete_until(now)
+        except Exception as exc:  # noqa: BLE001 - catch-up waits; live detection goes on
+            logger.warning("Reading the ingest watermark for catch-up failed (%s)", type(exc).__name__)
+            return None
+
     def detect_once(self, now: datetime) -> dict[str, int]:
+        """Live windows (previous + current hour) plus up to
+        catchup_hours_per_tick complete, never-evaluated past hours (oldest
+        first). A complete hour (it ends at or before the ingest watermark) is
+        marked in insights_evaluated_hours once evaluated, and a marked hour is
+        never evaluated again, live or by catch-up, across restarts too."""
         counts = {"anomalies_created": 0, "anomalies_updated": 0, "anomalies_recurred": 0,
-                  "anomalies_unchanged": 0, "anomalies_suppressed": 0}
+                  "anomalies_unchanged": 0, "anomalies_suppressed": 0, "catchup_hours": 0}
         touched: list[int] = []
-        for anomaly in self.detector.detect_all(now):
+        live = self.detector._windows(now)  # also refreshes learning / history_hours / rollup use
+        done = self.store.evaluated_hours([int(w.start.timestamp()) for w in live])
+        live = [w for w in live if int(w.start.timestamp()) not in done]
+        complete = self._complete_at(now)
+        catchup: list[_Window] = []
+        pending = 0
+        if complete is not None and self.cfg.insights.catchup_hours_per_tick > 0:
+            catchup, pending = self.detector.catchup_windows(
+                complete, exclude={int(w.start.timestamp()) for w in live},
+                limit=self.cfg.insights.catchup_hours_per_tick)
+        # Oldest first, so a day's row ends on its newest occurrence. Bounded
+        # by count and by time (always at least one hour, so it progresses).
+        deadline = time.monotonic() + float(self.cfg.insights.catchup_budget_secs)
+        for window in catchup:
+            if counts["catchup_hours"] and time.monotonic() >= deadline:
+                break
+            self._record(self.detector.detect_all(now, windows=[window]), now, counts, touched)
+            self.store.mark_hours_evaluated([int(window.start.timestamp())], "catchup")
+            counts["catchup_hours"] += 1
+        # Called every run, even with no live window left (it then finds
+        # nothing): a failing detector surfaces on each run, as before.
+        self._record(self.detector.detect_all(now, windows=live), now, counts, touched)
+        final = [int(w.start.timestamp()) for w in live
+                 if not w.partial and complete is not None and w.hour_end <= complete]
+        self.store.mark_hours_evaluated(final, "live")
+        self.catchup_pending_hours = max(0, pending - counts["catchup_hours"])
+        if self.classifier is not None and touched:
+            for row in self.store.anomalies_by_id(touched):
+                try:
+                    self.classifier(row)
+                except Exception as exc:  # noqa: BLE001 - classification never fails detection
+                    logger.warning("Classifying anomaly %s failed (%s)", row.get("id"), type(exc).__name__)
+        return counts
+
+    def _record(self, anomalies: list[dict[str, Any]], now: datetime, counts: dict[str, int],
+                touched: list[int]) -> None:
+        for anomaly in anomalies:
             # The day of the window, not of the run: the previous hour checked
             # just after midnight belongs to the day before.
             day = str(anomaly["evidence"].get("window_start") or now.strftime("%Y-%m-%d"))[:10]
@@ -1141,13 +1325,6 @@ class InsightsJob:
             counts[f"anomalies_{outcome}"] += 1
             if outcome != "unchanged":
                 touched.append(anomaly_id)
-        if self.classifier is not None and touched:
-            for row in self.store.anomalies_by_id(touched):
-                try:
-                    self.classifier(row)
-                except Exception as exc:  # noqa: BLE001 - classification never fails detection
-                    logger.warning("Classifying anomaly %s failed (%s)", row.get("id"), type(exc).__name__)
-        return counts
 
     def dispatch_pending(self) -> int:
         """Hand pending anomalies to the summary queue; returns how many it took."""

@@ -1138,6 +1138,8 @@ class WebApp:
             cfg, self.incidents, open_connection(cfg.webapp.db_path), notify=self._notify_incident,
             ai_dispatch=self.incident_ai.enqueue, complete_until=self._complete_until)
         self.insights.correlator = self.correlator
+        # Catch-up evaluates an event-hour once ingest is complete past it.
+        self.insights.complete_until = self._complete_until
         # Per-source-IP brute force / scanning / flood (behavioral.py), run by
         # the insights job before correlation, on its own read connection.
         self.behavioral = BehavioralDetector(cfg, open_connection(cfg.webapp.db_path), self.anomaly_store)
