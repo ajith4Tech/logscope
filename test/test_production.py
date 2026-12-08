@@ -570,6 +570,31 @@ def test_failing_object_or_prefix_does_not_block_other_ingest_and_is_retried_wit
         assert storage.get_state("last_successful_ingest_at") == last_success  # prefix outage = not successful
 
 
+def test_poll_progress_is_visible_during_a_poll_and_cleared_after():
+    cfg = load_app_config(CONFIG)
+    with tempfile.TemporaryDirectory() as td:
+        storage = LogStorage(Path(td) / "webapp.sqlite")
+        keys = [f"k3s-logs/logs/error/2026/09/07/00_00_0{i}_ok.gz" for i in range(3)]
+        objects = [{"Key": k, "ETag": f'"{i}"', "LastModified": "2026-09-07T00:00:00Z"} for i, k in enumerate(keys)]
+        bodies = {k: _gz(f"2026-09-07T00:00:00Z - app - web-0/nginx - from {k}") for k in keys}
+        s3 = _S3WithFailures(objects, bodies)
+        ingestor = S3Ingestor(cfg, storage)
+        ingestor.client = s3
+        seen = []
+        real_get = s3.get_object
+
+        def get_object(Bucket, Key):
+            seen.append((ingestor.progress.current_key, ingestor.progress.objects_ingested))
+            return real_get(Bucket, Key)
+
+        s3.get_object = get_object
+        assert ingestor.progress is None
+        result = ingestor.ingest_once()
+        assert result.objects_ingested == 3
+        assert seen == [(keys[0], 0), (keys[1], 1), (keys[2], 2)]
+        assert ingestor.progress is None  # cleared between polls
+
+
 def test_missing_object_is_dropped_from_retries():
     cfg = load_app_config(CONFIG)
     with tempfile.TemporaryDirectory() as td:
@@ -601,11 +626,30 @@ def test_status_reports_ingest_staleness_and_insights_errors(caplog):
         assert ingest["state"] == "degraded" and ingest["failing_objects"] == 1
         app._last_poll_finished = time.monotonic() - 10_000
         assert app.status()["ingest"]["state"] == "stalled"          # loop wedged; liveness unaffected
+        assert app.status()["ingest"]["current_poll"] is None
+
+        # One long poll that keeps reading objects is a backfill, not a stall:
+        # before the first poll finishes, and after an old one.
+        from webapp.api.ingest import PollProgress
+        mono = time.monotonic()
+        app.ingestor.progress = PollProgress(started=mono - 10_000, last_progress=mono - 5,
+                                             prefix="p/", current_key="p/k", objects_listed=9,
+                                             objects_ingested=7, records_ingested=40)
+        ingest = app.status()["ingest"]
+        assert ingest["state"] == "backfilling"
+        assert ingest["current_poll"]["objects_ingested"] == 7 and ingest["current_poll"]["current_key"] == "p/k"
+        app._last_poll_finished, started_at = None, app._started_at
+        app._started_at = mono - 10_000
+        assert app.status()["ingest"]["state"] == "backfilling"
+        app.ingestor.progress.last_progress = mono - 10_000           # poll stuck on one object
+        assert app.status()["ingest"]["state"] == "stalled"
+        app.ingestor.progress, app._started_at = None, started_at
+        app._last_poll_finished = time.monotonic() - 10_000
 
         # A failing insights run is logged and surfaced, and the loop survives.
         job = app.insights
 
-        def boom(now):
+        def boom(now, windows=None):
             job._stop.set()
             raise RuntimeError("detector exploded")
 

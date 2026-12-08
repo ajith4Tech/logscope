@@ -1307,19 +1307,40 @@ class WebApp:
     def ingest_health(self, status: dict) -> dict:
         """How current the cache is. state: ok | degraded (some objects or a
         prefix failing, still polling) | stale (no successful poll recently) |
-        stalled (the loop has not finished a poll recently) | starting | stopped."""
+        stalled (the loop has not finished a poll recently and is not moving) |
+        backfilling (one long poll still reading objects, e.g. over an empty
+        cache) | starting | stopped. current_poll describes the poll in
+        progress, or is None between polls."""
         poll = self.cfg.webapp.poll_interval_secs
         stale_after = max(_INGEST_STALE_POLLS * poll, _INGEST_STALE_MIN_SECS)
         now = time.monotonic()
         since_success = _seconds_since(status.get("last_successful_ingest_at"))
         since_loop = None if self._last_poll_finished is None else now - self._last_poll_finished
         failures = self.storage.object_failure_summary()
+        progress = getattr(self.ingestor, "progress", None)
+        poll_info = None
+        if progress is not None:
+            poll_info = {
+                "seconds_running": int(now - progress.started),
+                "seconds_since_progress": int(now - progress.last_progress),
+                "prefix": progress.prefix,
+                "current_key": progress.current_key,
+                "objects_listed": progress.objects_listed,
+                "objects_ingested": progress.objects_ingested,
+                "records_ingested": progress.records_ingested,
+            }
+        # A poll past the stall threshold that is still reading objects is a
+        # long catch-up (empty cache, long outage), not a wedged loop.
+        moving = poll_info is not None and poll_info["seconds_since_progress"] <= stale_after
         if not self._thread.is_alive():
             state = "stopped"
         elif since_loop is None:
-            state = "starting" if now - self._started_at < stale_after else "stalled"
+            if now - self._started_at < stale_after:
+                state = "starting"
+            else:
+                state = "backfilling" if moving else "stalled"
         elif since_loop > stale_after + poll:
-            state = "stalled"
+            state = "backfilling" if moving else "stalled"
         elif since_success is None or since_success > stale_after:
             state = "stale"
         elif (
@@ -1336,6 +1357,7 @@ class WebApp:
             "stale_after_secs": stale_after,
             "seconds_since_last_success": None if since_success is None else int(since_success),
             "seconds_since_last_poll": None if since_loop is None else int(since_loop),
+            "current_poll": poll_info,
             **failures,
         }
 

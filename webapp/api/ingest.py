@@ -4,6 +4,7 @@ import gzip
 import io
 import logging
 import sqlite3
+import time
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -104,10 +105,27 @@ def _missing_object(exc: Exception) -> bool:
     return code in ("NoSuchKey", "404", "NotFound")
 
 
+@dataclass
+class PollProgress:
+    """The poll in progress, read by the status thread. A first poll over an
+    empty cache (or one after a long outage) can run for hours; this tells a
+    long poll that keeps moving apart from a wedged one. Times are
+    time.monotonic(); fields are replaced one at a time, so a reader may see
+    a count one object ahead of the key, which is harmless for display."""
+    started: float
+    last_progress: float
+    prefix: str | None = None
+    current_key: str | None = None
+    objects_listed: int = 0
+    objects_ingested: int = 0
+    records_ingested: int = 0
+
+
 class S3Ingestor:
     def __init__(self, cfg: AppConfig, storage: LogStorage):
         self.cfg = cfg
         self.storage = storage
+        self.progress: PollProgress | None = None  # None between polls
         client_kwargs: dict[str, Any] = {"region_name": cfg.s3_region}
         if cfg.s3_access_key_id and cfg.s3_secret_access_key:
             client_kwargs["aws_access_key_id"] = cfg.s3_access_key_id
@@ -227,12 +245,32 @@ class S3Ingestor:
         result.objects_ingested += 1
         result.records_ingested += inserted
         result.last_object_last_modified = last_modified
+        if self.progress is not None:
+            self.progress.objects_ingested = result.objects_ingested
+            self.progress.records_ingested = result.records_ingested
+        self._advance()
         return None
+
+    def _advance(self, key: str | None = None) -> None:
+        progress = self.progress
+        if progress is not None:
+            if key is not None:
+                progress.current_key = key
+            progress.last_progress = time.monotonic()
 
     def ingest_once(self) -> IngestResult:
         """One poll. A prefix whose listing fails, or an object that cannot be
         read, is reported and retried later without stopping the others."""
+        now = time.monotonic()
+        self.progress = PollProgress(started=now, last_progress=now)
+        try:
+            return self._poll()
+        finally:
+            self.progress = None
+
+    def _poll(self) -> IngestResult:
         result = IngestResult()
+        progress = self.progress
         last_polled_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         bucket = self.cfg.s3_bucket
         prefix_errors: list[str] = []
@@ -244,6 +282,9 @@ class S3Ingestor:
             for spec in source_prefixes(self.cfg):
                 prefix = spec["prefix"]
                 specs[prefix] = spec
+                if progress is not None:
+                    progress.prefix = prefix
+                self._advance()
                 try:
                     start_after = self.storage.get_prefix_cursor(prefix)
                     max_key = start_after or ""
@@ -254,6 +295,9 @@ class S3Ingestor:
                         key = str(obj.get("Key") or "")
                         if not key or key.endswith("/"):
                             continue
+                        if progress is not None:
+                            progress.objects_listed += 1
+                        self._advance(key)
                         etag = _strip_quotes(str(obj.get("ETag") or ""))
                         last_modified = _dt_to_iso(obj.get("LastModified"))
                         # The cursor may pass a failed object: the failure table
@@ -288,6 +332,7 @@ class S3Ingestor:
                 if self.storage.object_seen(bucket, *ident):
                     self.storage.clear_object_failure(bucket, *ident)
                     continue
+                self._advance(failure["key"])
                 spec = specs.get(failure["prefix"])
                 if spec is None:  # prefix no longer configured
                     self.storage.clear_object_failure(bucket, *ident)

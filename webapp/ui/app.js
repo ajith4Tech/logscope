@@ -3266,6 +3266,8 @@ function updateHealthFromStatus(status) {
   const cached = `Cached ${formatCount(status.total_records || 0)} rows from ${formatCount(status.total_objects || 0)} objects`;
   if (ingest.state === 'stalled') {
     setHealth('error', 'Ingest stalled', 'Ingestion stalled: the S3 poll loop has not completed recently');
+  } else if (ingest.state === 'backfilling') {
+    setHealth('warn', 'Backfilling', `Backfilling from S3: ${describePoll(ingest.current_poll)} · ${cached}`);
   } else if (ingest.state === 'stale') {
     const since = ingest.seconds_since_last_success;
     const age = Number.isFinite(since) ? ` for ${Math.round(since / 60)}m` : '';
@@ -3993,10 +3995,18 @@ const INGEST_STATES = {
   degraded: ['warn', 'Degraded'],
   stale: ['error', 'Stale'],
   stalled: ['error', 'Stalled'],
+  backfilling: ['warn', 'Backfilling'],
   stopped: ['error', 'Stopped'],
   starting: ['unknown', 'Starting'],
   unknown: ['unknown', 'Unknown'],
 };
+
+// One long poll's progress: "running 3h 2m · 8,280 new objects (14,000 records)".
+function describePoll(poll) {
+  if (!poll) return 'poll in progress';
+  return `running ${formatDuration(poll.seconds_running)} · ${formatCount(poll.objects_ingested || 0)} new objects `
+    + `(${formatCount(poll.records_ingested || 0)} records) of ${formatCount(poll.objects_listed || 0)} listed`;
+}
 
 function renderIngestCard(status) {
   const ingest = status.ingest || {};
@@ -4006,6 +4016,11 @@ function renderIngestCard(status) {
     ? describeAge(status.last_successful_ingest_at) : 'never', status.last_successful_ingest_at ? '' : 'warn');
   kvRow(body, 'Last poll finished', Number.isFinite(ingest.seconds_since_last_poll)
     ? `${formatDuration(ingest.seconds_since_last_poll)} ago` : 'not yet');
+  const poll = ingest.current_poll;
+  if (poll) {
+    kvRow(body, 'Current poll', describePoll(poll), ingest.state === 'backfilling' ? 'warn' : '');
+    if (poll.current_key) kvRow(body, 'Reading', poll.current_key);
+  }
   kvRow(body, 'S3 ingest every', ingest.poll_interval_secs
     ? `${ingest.poll_interval_secs}s · stale after ${formatDuration(ingest.stale_after_secs)}` : '—');
   // Ingestion lag: how far the newest cached data trails the clock.
