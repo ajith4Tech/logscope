@@ -119,11 +119,46 @@ ROLLUP_REBUILD_BATCH = 50_000
 _ROLLUP_COLUMN = {"scope": "scope", "namespace": "namespace", "pod": "pod", "container": "container",
                   "severity_bucket": "severity"}
 _HOUR_SQL = f"CAST(ts_epoch / {ROLLUP_SECS} AS INTEGER) * {ROLLUP_SECS}"
+# Per-template hourly counts for the message_frequency detector: entries per
+# (UTC hour, namespace, pod, container, severity, template), where template is
+# parser.message_template(message), computed once at ingest and stored on the
+# record (records.template). Kept in the same transaction as every insert,
+# prune and ts_epoch backfill, like counts_hourly. A separate table, not a
+# column of counts_hourly: the dashboard, alerts and the other detectors sum
+# counts_hourly, and a template key would multiply its rows.
+_TEMPLATE_ROLLUP_SQL = (
+    "CREATE TABLE IF NOT EXISTS template_counts_hourly ("
+    "hour_epoch INTEGER NOT NULL, namespace TEXT NOT NULL, pod TEXT NOT NULL, container TEXT NOT NULL, "
+    "severity TEXT NOT NULL, template TEXT NOT NULL, n INTEGER NOT NULL, "
+    "PRIMARY KEY (hour_epoch, namespace, pod, container, severity, template)) WITHOUT ROWID"
+)
+_UPSERT_TEMPLATE_ROLLUP = (
+    "INSERT INTO template_counts_hourly (hour_epoch, namespace, pod, container, severity, template, n) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (hour_epoch, namespace, pod, container, severity, template) "
+    "DO UPDATE SET n = n + excluded.n"
+)
+# Bump when parser.message_template changes what it returns: every stored
+# template is then recomputed in the background (template_backfill_step), so
+# baselines and current windows never compare templates of two versions.
+TEMPLATE_VERSION = "1"
+# Rows given their template per locked step of the background backfill
+# (template_backfill_step). A template costs about 250 us on average on real
+# cluster lines (up to a few ms for 20+ KB lines), so a step holds the writer
+# lock for about 0.1-0.3 s.
+TEMPLATE_BACKFILL_BATCH = 500
 _UPSERT_ROLLUP = (
     "INSERT INTO counts_hourly (hour_epoch, scope, namespace, pod, container, severity, n) "
     "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (hour_epoch, scope, namespace, pod, container, severity) "
     "DO UPDATE SET n = n + excluded.n"
 )
+
+
+def _message_template(message: str) -> str:
+    """parser.message_template, imported on first use (parser imports this
+    module)."""
+    from .parser import message_template
+
+    return message_template(message)
 
 
 def hour_of(epoch: float) -> int:
@@ -453,6 +488,10 @@ class LogStorage:
         # counts_hourly is complete (no rebuild pending); see rebuild_rollup_step.
         self.rollup_ready = False
         self.rollup_error: str | None = None  # set by the server's rebuild loop
+        # template_counts_hourly is complete and every row has its template
+        # (no backfill pending); see template_backfill_step.
+        self.template_ready = False
+        self.template_error: str | None = None  # set by the server's backfill loop
         self.use_rollup = True  # False forces the raw-row path (tests compare both)
         self._rows_since_analyze = 0
         self._has_stats = False
@@ -579,6 +618,10 @@ class LogStorage:
             # Access-log fields (method/path/status/client_ip/...) for rows that
             # are HTTP access logs; NULL otherwise. Older rows stay NULL.
             cur.execute("ALTER TABLE records ADD COLUMN http_meta TEXT")
+        if "template" not in columns:
+            # parser.message_template(message), set at ingest. Rows written by
+            # an older version get it from template_backfill_step.
+            cur.execute("ALTER TABLE records ADD COLUMN template TEXT")
         for name in _LEGACY_RECORD_INDEXES:
             cur.execute(f"DROP INDEX IF EXISTS {name}")
         for statement in _RECORD_INDEXES:
@@ -593,6 +636,12 @@ class LogStorage:
             if not self._rollup_consistent():
                 self._restart_rollup()
         self.rollup_ready = self._get_state("rollup_upper") is None
+        if self._table_sql("template_counts_hourly") is None:
+            cur.execute(_TEMPLATE_ROLLUP_SQL)
+            self._restart_template_rollup()
+        elif self._get_state("template_version") != TEMPLATE_VERSION or not self._template_rollup_consistent():
+            self._restart_template_rollup()
+        self.template_ready = self._get_state("template_upper") is None
         self._init_fts(cur)
         if self.fts_layout == "external":
             cur.execute("INSERT INTO records_fts(records_fts, rank) VALUES ('automerge', ?)", (FTS_AUTOMERGE,))
@@ -656,6 +705,100 @@ class LogStorage:
             f"WHERE {where} AND ts_epoch IS NOT NULL AND {counted} GROUP BY 1, 2, 3, 4, 5, 6",
             (*args, *counted_args)).fetchall()
         return {tuple(row[:6]): sign * int(row[6]) for row in rows}
+
+    # -- per-template hourly rollup ------------------------------------------------
+
+    def _template_bounds(self) -> tuple[int, int]:
+        """(done, upper) of a pending template backfill: rows with
+        done < id <= upper may lack their (current-version) template and are
+        not in template_counts_hourly yet. Rows above upper were added at insert."""
+        return int(self._get_state("template_done") or 0), int(self._get_state("template_upper") or 0)
+
+    def _restart_template_rollup(self) -> None:
+        """Empty template_counts_hourly and schedule every existing row for the
+        background backfill (which also recomputes its stored template)."""
+        self._conn.execute("DELETE FROM template_counts_hourly")
+        self._conn.execute("DELETE FROM app_state WHERE name IN ('template_done', 'template_upper')")
+        upper = int(self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM records").fetchone()[0])
+        if upper:
+            self._set_state("template_upper", str(upper))
+            self._set_state("template_done", "0")
+        self._set_state("template_version", TEMPLATE_VERSION)
+        self.template_ready = not upper
+
+    def _template_counted_sql(self) -> tuple[str, list[Any]]:
+        """A condition on records.id: the row is in template_counts_hourly."""
+        if self.template_ready:
+            return "1", []
+        done, upper = self._template_bounds()
+        return "(id <= ? OR id > ?)", [done, upper]
+
+    def _template_rollup_consistent(self) -> bool:
+        """Like _rollup_consistent: a version without the template rollup (a
+        downgrade) inserts and prunes without updating it."""
+        self.template_ready = self._get_state("template_upper") is None
+        counted, args = self._template_counted_sql()
+        rows = int(self._conn.execute(
+            f"SELECT COUNT(*) FROM records WHERE ts_epoch IS NOT NULL AND {counted}", args).fetchone()[0])
+        total = int(self._conn.execute("SELECT COALESCE(SUM(n), 0) FROM template_counts_hourly").fetchone()[0])
+        if rows != total:
+            logger.warning("Template rollup does not match the records (%d vs %d); rebuilding it", total, rows)
+        return rows == total
+
+    def _template_rollup_apply(self, deltas: dict[tuple, int]) -> None:
+        if not deltas:
+            return
+        self._conn.executemany(_UPSERT_TEMPLATE_ROLLUP, [(*key, n) for key, n in deltas.items() if n])
+        gone = [key for key, n in deltas.items() if n < 0]
+        if gone:
+            self._conn.executemany(
+                "DELETE FROM template_counts_hourly WHERE hour_epoch = ? AND namespace = ? AND pod = ? "
+                "AND container = ? AND severity = ? AND template = ? AND n <= 0", gone)
+
+    def _template_deltas(self, where: str, args: list[Any], sign: int) -> dict[tuple, int]:
+        """Counts of the matching records that are in the template rollup."""
+        counted, counted_args = self._template_counted_sql()
+        rows = self._conn.execute(
+            f"SELECT {_HOUR_SQL}, namespace, pod, container, severity_bucket, template, COUNT(*) FROM records "
+            f"WHERE {where} AND ts_epoch IS NOT NULL AND template IS NOT NULL AND {counted} "
+            "GROUP BY 1, 2, 3, 4, 5, 6", (*args, *counted_args)).fetchall()
+        return {tuple(row[:6]): sign * int(row[6]) for row in rows}
+
+    @_locked
+    def template_backfill_step(self, batch: int = TEMPLATE_BACKFILL_BATCH) -> bool:
+        """Give one id range of rows their template (recomputed, so a new
+        TEMPLATE_VERSION replaces old ones) and count them in
+        template_counts_hourly. Returns True when every row is done. Each step
+        commits, so a restart resumes; meanwhile detection reads raw rows."""
+        if self.template_ready:
+            return True
+        done, upper = self._template_bounds()
+        hi = min(done + batch, upper)
+        rows = self._conn.execute(
+            "SELECT id, ts_epoch, namespace, pod, container, severity_bucket, message, template FROM records "
+            "WHERE id > ? AND id <= ?", (done, hi)).fetchall()
+        updates: list[tuple[str, int]] = []
+        deltas: dict[tuple, int] = {}
+        for row in rows:
+            template = _message_template(row["message"])
+            if template != row["template"]:
+                updates.append((template, int(row["id"])))
+            if row["ts_epoch"] is not None:
+                key = (hour_of(float(row["ts_epoch"])), row["namespace"], row["pod"], row["container"],
+                       row["severity_bucket"], template)
+                deltas[key] = deltas.get(key, 0) + 1
+        if updates:
+            self._conn.executemany("UPDATE records SET template = ? WHERE id = ?", updates)
+        self._template_rollup_apply(deltas)
+        if hi >= upper:
+            self._conn.execute("DELETE FROM app_state WHERE name IN ('template_done', 'template_upper')")
+            self.template_ready = True
+        else:
+            self._set_state("template_done", str(hi))
+        self._conn.commit()
+        if self.template_ready:
+            logger.info("Message templates backfilled")
+        return self.template_ready
 
     # -- maintenance ------------------------------------------------------------------
 
@@ -728,7 +871,7 @@ class LogStorage:
         counted like one at ingest."""
         rows = self._conn.execute(
             "SELECT id, timestamp, source_key, source_etag, ingested_at, scope, namespace, pod, container, "
-            "severity_bucket FROM records WHERE ts_epoch IS NULL ORDER BY id LIMIT ?", (batch,)
+            "severity_bucket, message, template FROM records WHERE ts_epoch IS NULL ORDER BY id LIMIT ?", (batch,)
         ).fetchall()
         if not rows:
             self.ts_backfill_pending = False
@@ -765,6 +908,19 @@ class LogStorage:
                        row["severity_bucket"])
                 deltas[key] = deltas.get(key, 0) + 1
         self._rollup_apply(deltas)
+        # The same for the template rollup, whose backfill has its own range.
+        tdone, tupper = self._template_bounds()
+        tdeltas: dict[tuple, int] = {}
+        for epoch, record_id in updates:
+            if self.template_ready or record_id <= tdone or record_id > tupper:
+                row = by_id[record_id]
+                template = row["template"]
+                if template is None:
+                    template = _message_template(row["message"])
+                    self._conn.execute("UPDATE records SET template = ? WHERE id = ?", (template, record_id))
+                key = (hour_of(epoch), row["namespace"], row["pod"], row["container"], row["severity_bucket"], template)
+                tdeltas[key] = tdeltas.get(key, 0) + 1
+        self._template_rollup_apply(tdeltas)
         self._conn.commit()
         return len(updates)
 
@@ -1077,7 +1233,13 @@ class LogStorage:
         inserted = 0
         fallbacks = 0
         rollup: dict[tuple, int] = {}
+        template_rollup: dict[tuple, int] = {}
         for record in records:
+            # parser.make_record computes it while parsing; other callers
+            # (tests, tools) get it here.
+            template = record.get("template")
+            if template is None:
+                template = _message_template(record["message"])
             # make_record fills ts_epoch (the S3 object's time when the line's
             # timestamp does not parse, flagged ts_fallback); callers that
             # leave it out get the timestamp parsed here, else the time now.
@@ -1091,8 +1253,9 @@ class LogStorage:
                 """
                 INSERT OR IGNORE INTO records(
                     timestamp, ts_epoch, severity_bucket, scope, namespace, pod, container,
-                    message, raw_line, source_key, source_etag, line_number, is_falco, ingested_at, http_meta
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    message, raw_line, source_key, source_etag, line_number, is_falco, ingested_at, http_meta,
+                    template
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["timestamp"],
@@ -1110,6 +1273,7 @@ class LogStorage:
                     int(record["is_falco"]),
                     _utc_now(),
                     record.get("http_meta"),
+                    template,
                 ),
             )
             if cur.rowcount:
@@ -1118,11 +1282,14 @@ class LogStorage:
                 key = (hour_of(float(epoch)), record["scope"], record["namespace"], record["pod"],
                        record["container"], record["severity_bucket"])
                 rollup[key] = rollup.get(key, 0) + 1
+                tkey = (key[0], key[2], key[3], key[4], key[5], template)
+                template_rollup[tkey] = template_rollup.get(tkey, 0) + 1
                 if self.fts_enabled:
                     self._fts_index_row(cur, int(cur.lastrowid), record["message"], record["raw_line"])
         if fallbacks:
             self._add_ts_fallbacks(fallbacks)
         self._rollup_apply(rollup)  # new ids are always above a pending rebuild's range
+        self._template_rollup_apply(template_rollup)  # and above a pending template backfill's
         if inserted:
             # The newest id the rollup has counted: readers on other
             # connections (Insights) check that no writer went around it.
@@ -1963,6 +2130,7 @@ class LogStorage:
             return 0
         ids_json = json.dumps(ids)
         self._rollup_apply(self._rollup_deltas("id IN (SELECT value FROM json_each(?))", [ids_json], -1))
+        self._template_rollup_apply(self._template_deltas("id IN (SELECT value FROM json_each(?))", [ids_json], -1))
         if self.fts_enabled:
             self._fts_delete_ids(ids_json)
         self._conn.execute("DELETE FROM records WHERE id IN (SELECT value FROM json_each(?))", (ids_json,))
@@ -2189,6 +2357,9 @@ class LogStorage:
         if not self.rollup_ready:
             done, upper = self._rollup_bounds()
             out["rollup_rebuild"] = {"ids_remaining": max(0, upper - done), "last_error": self.rollup_error}
+        if not self.template_ready:
+            done, upper = self._template_bounds()
+            out["template_backfill"] = {"ids_remaining": max(0, upper - done), "last_error": self.template_error}
         if self.ts_backfill_pending:
             # Until done, these rows are left out of time-filtered queries.
             out["ts_backfill"] = {"rows_remaining": self.ts_backfill_remaining(), "last_error": self.ts_backfill_error}

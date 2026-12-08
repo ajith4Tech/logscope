@@ -16,8 +16,7 @@ from typing import Any
 
 from .actions import step_execution_fields
 from .config import AppConfig, InsightsConfig
-from .parser import access_log_fields
-from .patterns import normalize_message
+from .parser import message_template  # also re-exported: insights.message_template
 from .storage import SQLITE_BUSY_TIMEOUT_SECS
 
 logger = logging.getLogger(__name__)
@@ -34,11 +33,15 @@ _SAMPLE_SCAN_ROWS = 500
 # query holds the database for the whole multi-day window.
 _BASELINE_SLICE_HOURS = 24
 _RULE_KEY_SQL_FUNCTION = "logscope_rule_key"
-# Template grouping for message_frequency: the full pattern normalizer
-# (patterns.normalize_message), so lines that differ only in variable parts
-# (IPs, timestamps, numbers) collapse into one key. rule_key_of (raw text,
-# intentionally) stays for Falco rule-name grouping only.
+# Template grouping for message_frequency: parser.message_template (the full
+# pattern normalizer), so lines that differ only in variable parts (IPs,
+# timestamps, numbers) collapse into one key. It is stored per record at
+# ingest (records.template) and counted per hour (template_counts_hourly), so
+# detection never calls it per row; the SQL function only fills in rows an
+# older version wrote, until the background backfill has reached them.
+# rule_key_of (raw text, intentionally) stays for Falco rule-name grouping only.
 _TEMPLATE_SQL_FUNCTION = "logscope_message_template"
+_TEMPLATE_SQL = f"COALESCE(template, {_TEMPLATE_SQL_FUNCTION}(message))"
 
 # Ports of the UI's message-normalization (webapp/ui/app.js ruleKeyOf) so the
 # grouping keys used for anomaly detection are identical to the ones used for
@@ -82,24 +85,6 @@ def falco_target(message: str) -> tuple[str | None, str | None]:
     ns = _FALCO_NS_RE.search(text)
     pod = _FALCO_POD_RE.search(text)
     return (ns.group(1) if ns else None, pod.group(1) if pod else None)
-
-
-_PATH_NUM_RE = re.compile(r"\d+")
-
-
-def message_template(message: str) -> str:
-    """Grouping key for message_frequency. For an HTTP access-log line, the
-    template is method + digit-normalized path + status, so each request shape
-    (a /?author=N scan, a /wp-login.php flood, a CVE probe) is one stable
-    template while lines differing only in IP/time/status-size collapse. The
-    plain whole-line normalizer would instead fold the quoted request line into
-    one "<STR>", losing method and path. Non-access lines fall back to it."""
-    text = str(message or "")
-    fields = access_log_fields(text)
-    if fields is not None:
-        path = _PATH_NUM_RE.sub("<N>", str(fields.get("path") or ""))
-        return f"{fields.get('method') or '-'} {path} {fields['status']}"
-    return normalize_message(text)
 
 
 def is_spike(current: int, baseline: float, multiplier: float, min_count: int) -> bool:
@@ -595,6 +580,7 @@ class InsightsDetector:
         # complete (checked once per run in _windows); False forces raw rows.
         self.use_rollup = True
         self._rollup = False
+        self._template_rollup = False
         with self._lock:
             self._conn.create_function(_RULE_KEY_SQL_FUNCTION, 1, rule_key_of, deterministic=True)
             self._conn.create_function(_TEMPLATE_SQL_FUNCTION, 1, message_template, deterministic=True)
@@ -644,6 +630,7 @@ class InsightsDetector:
         span, min_history = self._spans()
         first = self._first_record_time()
         self._rollup = self.use_rollup and self._rollup_complete()
+        self._template_rollup = self._rollup and self._template_rollup_complete()
         self.history_hours = (
             None if first is None else round(max(0.0, (hour_start - first).total_seconds() / 3600), 1)
         )
@@ -722,13 +709,38 @@ class InsightsDetector:
         except (sqlite3.OperationalError, ValueError):
             return False
 
-    @staticmethod
-    def _rollup_sql(sql: str) -> str | None:
-        """A key or filter expression on counts_hourly, or None when it needs
-        the message (rule keys). The expressions are fixed by the detectors."""
-        if _RULE_KEY_SQL_FUNCTION in sql or "message" in sql:
+    def _template_rollup_complete(self) -> bool:
+        """template_counts_hourly holds every row with its current template:
+        no template backfill pending. The rest (ts_epoch backfill, writers
+        around LogStorage) is _rollup_complete's check: both rollups are
+        written in the same transaction, under the same rollup_max_id."""
+        try:
+            if not self._query("SELECT 1 FROM sqlite_master WHERE name = 'template_counts_hourly'", ()):
+                return False
+            return not self._query("SELECT 1 FROM app_state WHERE name = 'template_upper'", ())
+        except sqlite3.OperationalError:
+            return False
+
+    def _rollup_target(self, keys: tuple[str, ...], where: str) -> tuple[str, list[str], str] | None:
+        """(table, key expressions, filter) on the hourly rollup that can count
+        these keys and filter, or None when only records can (rule keys need
+        the message). Template keys and filters go to template_counts_hourly,
+        the rest to counts_hourly. The expressions are fixed by the detectors."""
+        exprs = [*keys, where]
+        if any(_TEMPLATE_SQL in e for e in exprs):
+            if not self._template_rollup:
+                return None
+            table, exprs = "template_counts_hourly", [e.replace(_TEMPLATE_SQL, "template") for e in exprs]
+            if any("scope" in e for e in exprs):
+                return None  # not a column of the template rollup
+        elif self._rollup:
+            table = "counts_hourly"
+        else:
             return None
-        return sql.replace("severity_bucket", "severity")
+        if any(_RULE_KEY_SQL_FUNCTION in e or _TEMPLATE_SQL_FUNCTION in e or "message" in e for e in exprs):
+            return None
+        exprs = [e.replace("severity_bucket", "severity") for e in exprs]
+        return table, exprs[:-1], exprs[-1]
 
     def _query(self, sql: str, args: tuple) -> list[sqlite3.Row]:
         with self._lock:
@@ -744,13 +756,13 @@ class InsightsDetector:
         select = ", ".join(f"{expr} AS k{i}" for i, expr in enumerate(keys))
         group = ", ".join(f"k{i}" for i in range(len(keys)))
         out: dict[tuple, int] = {}
-        rollup_keys = [self._rollup_sql(k) for k in keys]
-        rollup_where = self._rollup_sql(where)
+        target = self._rollup_target(keys, where)
         h1 = math.ceil(start.timestamp() / 3600) * 3600
         h2 = math.floor(end.timestamp() / 3600) * 3600
-        if self._rollup and rollup_where is not None and None not in rollup_keys and h1 < h2:
+        if target is not None and h1 < h2:
+            table, rollup_keys, rollup_where = target
             rows = self._query(
-                f"SELECT {', '.join(f'{k} AS k{i}' for i, k in enumerate(rollup_keys))}, SUM(n) FROM counts_hourly "
+                f"SELECT {', '.join(f'{k} AS k{i}' for i, k in enumerate(rollup_keys))}, SUM(n) FROM {table} "
                 f"WHERE hour_epoch >= ? AND hour_epoch < ?{rollup_where} GROUP BY {group}", (h1, h2, *args))
             for row in rows:
                 out[tuple(row[i] for i in range(len(keys)))] = int(row[len(keys)])
@@ -987,7 +999,7 @@ class InsightsDetector:
         # only in variable parts (IPs, timestamps, numbers) collapse into one
         # key and a real frequency spike can be seen. The stored rule_key is
         # the readable template; the severity carries into the urgency.
-        template = f"{_TEMPLATE_SQL_FUNCTION}(message)"
+        template = _TEMPLATE_SQL
         return self._rate_anomalies(
             now,
             type_="message_frequency",

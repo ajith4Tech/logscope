@@ -1060,6 +1060,7 @@ class WebApp:
         self._fts_thread = threading.Thread(target=self._fts_migration_loop, daemon=True)
         self._ts_thread = threading.Thread(target=self._ts_backfill_loop, daemon=True)
         self._rollup_thread = threading.Thread(target=self._rollup_rebuild_loop, daemon=True)
+        self._template_thread = threading.Thread(target=self._template_backfill_loop, daemon=True)
         self._started_at = time.monotonic()
         self._last_poll_finished: float | None = None
         self.anomaly_store = AnomalyStore(cfg.webapp.db_path)
@@ -1184,6 +1185,8 @@ class WebApp:
             self._ts_thread.start()
         if not self.storage.rollup_ready:
             self._rollup_thread.start()
+        if not self.storage.template_ready:
+            self._template_thread.start()
         try:  # cheap; a database without statistics gets a full ANALYZE from the ingest loop
             self.storage.optimize()
             self._last_optimize_at = time.monotonic()
@@ -1206,6 +1209,8 @@ class WebApp:
             self._ts_thread.join(timeout=5)
         if self._rollup_thread.is_alive():
             self._rollup_thread.join(timeout=5)
+        if self._template_thread.is_alive():
+            self._template_thread.join(timeout=5)
         if self.cfg.insights.enabled:
             self.insights.stop()
         self.summary_worker.stop()
@@ -1265,6 +1270,12 @@ class WebApp:
         (storage.ROLLUP_REBUILD_BATCH ids per step). Count queries use raw
         rows until it is complete."""
         self._background_steps("Building the hourly rollup", self.storage.rebuild_rollup_step, "rollup_error")
+
+    def _template_backfill_loop(self) -> None:
+        """Give rows written by an older version their message template and
+        count them per template and hour (storage.TEMPLATE_BACKFILL_BATCH rows
+        per step). message_frequency reads raw rows until it is complete."""
+        self._background_steps("Backfilling message templates", self.storage.template_backfill_step, "template_error")
 
     def _maybe_maintain(self) -> None:
         """Planner statistics and full-text index upkeep, from the ingest

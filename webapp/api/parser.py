@@ -7,6 +7,7 @@ from typing import Any
 
 from logscope.lineformat import FIELD_SEPARATOR, TIMESTAMP_PATTERN
 
+from .patterns import normalize_message
 from .storage import to_epoch
 
 # The timestamp group comes from the constant render validates format.* against.
@@ -121,6 +122,28 @@ def access_log_fields(message: str) -> dict[str, Any] | None:
     }
 
 
+_PATH_NUM_RE = re.compile(r"\d+")
+_UNPARSED = object()
+
+
+def message_template(message: str, fields: Any = _UNPARSED) -> str:
+    """Grouping key for message_frequency, stored per record at ingest
+    (records.template). For an HTTP access-log line, the template is method +
+    digit-normalized path + status, so each request shape (a /?author=N scan,
+    a /wp-login.php flood, a CVE probe) is one stable template while lines
+    differing only in IP/time/status-size collapse. The plain whole-line
+    normalizer would instead fold the quoted request line into one "<STR>",
+    losing method and path. Non-access lines fall back to it. `fields` is
+    access_log_fields(message) when the caller has already parsed it."""
+    text = str(message or "")
+    if fields is _UNPARSED:
+        fields = access_log_fields(text)
+    if fields is not None:
+        path = _PATH_NUM_RE.sub("<N>", str(fields.get("path") or ""))
+        return f"{fields.get('method') or '-'} {path} {fields['status']}"
+    return normalize_message(text)
+
+
 def access_log_severity(status: int) -> str | None:
     """Status-based severity override, or None to keep existing classification.
     >=500 -> error; 401/403/404/429 -> warning; everything else unchanged."""
@@ -172,13 +195,12 @@ def make_record(
     severity_bucket = source_bucket
     http_meta: str | None = None
     # Access-log re-classification is additive and skips security (Falco) lines.
-    if scope != "security":
-        fields = access_log_fields(parsed.message)
-        if fields is not None:
-            http_meta = json.dumps(fields, separators=(",", ":"))
-            override = access_log_severity(int(fields["status"]))
-            if override is not None:
-                severity_bucket = override
+    fields = access_log_fields(parsed.message)
+    if scope != "security" and fields is not None:
+        http_meta = json.dumps(fields, separators=(",", ":"))
+        override = access_log_severity(int(fields["status"]))
+        if override is not None:
+            severity_bucket = override
     return {
         "timestamp": parsed.timestamp,
         "ts_epoch": ts_epoch,
@@ -195,4 +217,5 @@ def make_record(
         "line_number": line_number,
         "is_falco": 1 if scope == "security" else 0,
         "http_meta": http_meta,
+        "template": message_template(parsed.message, fields),
     }
