@@ -54,6 +54,12 @@ TYPE = "web_behavioral"
 SUBTYPES = ("brute_force", "scanning", "flood")
 # Bounds one run: aggregated (namespace, ip, pod, path, status) rows read.
 MAX_GROUP_ROWS = 200_000
+# An IP "appears" in a sample line when it is not part of a longer run of
+# word characters, dots or colons (so 10.0.0.1 is not found in 10.0.0.12).
+# For an IP made only of those characters that is exactly: it equals one
+# maximal run, so each anomaly's text is split into runs once and every IP is
+# a set lookup, instead of one regex per (anomaly, IP).
+_IP_TOKEN_RE = re.compile(r"[\w.:]+")
 TOP_PATHS = 5
 SCANNER_ATTACK_TYPES = frozenset({"scanner"})
 
@@ -210,16 +216,31 @@ class BehavioralDetector:
             "SELECT namespace, attack_type, evidence FROM anomalies WHERE type != ? AND attack_type IS NOT NULL "
             "AND namespace IN (SELECT value FROM json_each(?)) AND json_extract(evidence, '$.window_end') >= ?",
             (TYPE, json.dumps(namespaces), start.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        # Per namespace: IPs that are one token (almost all), and the rest
+        # (e.g. "[::1]"), which keep the per-IP search.
+        plain: dict[str, set[str]] = {}
+        other: dict[str, list[str]] = {}
+        for ns, ip in groups:
+            if _IP_TOKEN_RE.fullmatch(ip):
+                plain.setdefault(ns, set()).add(ip)
+            else:
+                other.setdefault(ns, []).append(ip)
         out: dict[tuple, set[str]] = {}
         for row in rows:
+            ns = row["namespace"]
+            if ns not in plain and ns not in other:
+                continue
             try:
                 messages = json.loads(row["evidence"]).get("sample_messages") or []
             except (TypeError, ValueError, AttributeError):
                 continue
             text = "\n".join(m for m in messages if isinstance(m, str))
-            for ns, ip in groups:
-                if ns == row["namespace"] and re.search(rf"(?<![\w.:]){re.escape(ip)}(?![\w.:])", text):
-                    out.setdefault((ns, ip), set()).add(str(row["attack_type"]))
+            attack_type = str(row["attack_type"])
+            for ip in plain.get(ns, set()).intersection(_IP_TOKEN_RE.findall(text)):
+                out.setdefault((ns, ip), set()).add(attack_type)
+            for ip in other.get(ns, ()):
+                if re.search(rf"(?<![\w.:]){re.escape(ip)}(?![\w.:])", text):
+                    out.setdefault((ns, ip), set()).add(attack_type)
         return out
 
     # -- skips ---------------------------------------------------------------------

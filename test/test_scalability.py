@@ -1,8 +1,10 @@
 """Scalability hardening: message templates stored at ingest and counted per
-hour (message_frequency without a Python call per row)."""
+hour (message_frequency without a Python call per row), and the behavioral
+detector's IP matching without a regex per (anomaly, IP)."""
 
 from __future__ import annotations
 
+import json
 import random
 import sqlite3
 import sys
@@ -16,7 +18,10 @@ sys.path.insert(0, str(ROOT / "test"))
 
 from test_insights import make_job  # noqa: E402
 
+from webapp.api import behavioral as behavioral_mod  # noqa: E402
 from webapp.api import insights as insights_mod  # noqa: E402
+from webapp.api.behavioral import BehavioralDetector  # noqa: E402
+from webapp.api.config import load_app_config  # noqa: E402
 from webapp.api.insights import AnomalyStore, InsightsDetector, message_template  # noqa: E402
 from webapp.api.parser import make_record  # noqa: E402
 from webapp.api.storage import LogStorage, open_connection  # noqa: E402
@@ -259,3 +264,80 @@ def test_message_frequency_at_realistic_volume_runs_well_under_the_interval(tmp_
     assert calls[0] == 0
     assert found == []  # steady traffic: the baseline was read for every candidate, none is a spike
     assert elapsed < 30, f"message_frequency took {elapsed:.1f} s"
+
+
+# -- 2. behavioral IP matching ----------------------------------------------------------
+
+
+def _old_signature_types(groups, rows):
+    """The matching before this change: one regex per (anomaly, IP)."""
+    import re
+
+    out: dict[tuple, set[str]] = {}
+    for row in rows:
+        messages = json.loads(row["evidence"]).get("sample_messages") or []
+        text = "\n".join(m for m in messages if isinstance(m, str))
+        for ns, ip in groups:
+            if ns == row["namespace"] and re.search(rf"(?<![\w.:]){re.escape(ip)}(?![\w.:])", text):
+                out.setdefault((ns, ip), set()).add(str(row["attack_type"]))
+    return out
+
+
+class _Rows:
+    """BehavioralDetector with the anomaly rows of _signature_types supplied."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def detector(self, tmp_path):
+        db = tmp_path / "c.sqlite"
+        LogStorage(db)
+        det = BehavioralDetector(load_app_config(CONFIG), open_connection(db), AnomalyStore(db))
+        det._rows = lambda sql, args: self.rows
+        return det
+
+
+def _anomaly_rows(n: int, ips: list[str], rnd: random.Random) -> list[dict]:
+    rows = []
+    for i in range(n):
+        sample = rnd.sample(ips, 5)
+        messages = [f'{ip} - - [07/Sep/2026:10:00:00 +0000] "GET /wp-login.php HTTP/1.1" 401 0' for ip in sample]
+        messages.append(f"blocked {sample[0]}:5678 and 10.9.9.99x")  # ip:port and longer runs never match
+        rows.append({"namespace": "web" if i % 4 else "shop", "attack_type": f"type{i % 3}",
+                     "evidence": json.dumps({"sample_messages": messages})})
+    return rows
+
+
+def test_signature_types_matches_exactly_what_the_regex_did(tmp_path):
+    rnd = random.Random(3)
+    ips = [f"10.0.{i // 250}.{i % 250}" for i in range(400)] + ["10.0.0.1", "10.0.0.12", "2001:db8::7", "[::1]",
+                                                               "fe80::1%eth0", "10.9.9.99"]
+    rows = _anomaly_rows(60, ips, rnd)
+    rows.append({"namespace": "web", "attack_type": "edge", "evidence": json.dumps(
+        {"sample_messages": ["from [::1] and fe80::1%eth0 and 10.0.0.12 then 2001:db8::7."]})})
+    groups = {(ns, ip): None for ns in ("web", "shop", "other") for ip in ips}
+    new = _Rows(rows).detector(tmp_path)._signature_types(groups, NOW)
+    assert new == _old_signature_types(groups, rows)
+    assert "edge" in new[("web", "[::1]")] and "edge" in new[("web", "10.0.0.12")]
+    assert ("web", "10.0.0.1") not in new or "edge" not in new[("web", "10.0.0.1")]
+
+
+def test_signature_types_is_not_a_regex_per_anomaly_and_ip(tmp_path, monkeypatch):
+    rnd = random.Random(5)
+    ips = [f"172.16.{i // 250}.{i % 250}" for i in range(1000)]
+    rows = _anomaly_rows(100, ips, rnd)
+    groups = {("web", ip): None for ip in ips}
+    det = _Rows(rows).detector(tmp_path)
+    searches = [0]
+    real_search = behavioral_mod.re.search
+
+    def counting_search(*args, **kwargs):
+        searches[0] += 1
+        return real_search(*args, **kwargs)
+
+    monkeypatch.setattr(behavioral_mod.re, "search", counting_search)
+    began = time.perf_counter()
+    found = det._signature_types(groups, NOW)
+    elapsed = time.perf_counter() - began
+    assert searches[0] == 0  # 100 x 1000 = 100,000 compiled regexes before
+    assert found and elapsed < 0.5, f"{elapsed:.3f} s"
