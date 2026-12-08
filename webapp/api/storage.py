@@ -2121,6 +2121,55 @@ class LogStorage:
         self._prune_bookkeeping(cutoff_epoch, release=bool(removed))
         return removed
 
+    @_reading
+    def space_usage(self) -> dict[str, Any]:
+        """The cache volume and database as size-based pruning sees them:
+        free pages inside the database count as free (inserts reuse them),
+        so pruning that frees pages but not file bytes still makes room.
+        used_percent is None when the volume cannot be measured."""
+        page_size = int(self._c().execute("PRAGMA page_size").fetchone()[0])
+        pages = int(self._c().execute("PRAGMA page_count").fetchone()[0])
+        free_bytes_in_db = int(self._c().execute("PRAGMA freelist_count").fetchone()[0]) * page_size
+        try:
+            wal_bytes = os.path.getsize(f"{self.db_path}-wal")
+        except OSError:
+            wal_bytes = 0
+        out: dict[str, Any] = {"db_live_bytes": max(0, pages * page_size - free_bytes_in_db) + wal_bytes,
+                               "used_percent": None, "disk_total_bytes": None}
+        try:
+            usage = shutil.disk_usage(self.db_path.parent)
+        except OSError:
+            return out
+        if usage.total:
+            used = max(0, usage.total - usage.free - free_bytes_in_db)
+            out["used_percent"] = round(100.0 * used / usage.total, 2)
+            out["disk_total_bytes"] = usage.total
+        return out
+
+    def prune_for_space(self, bytes_to_free: int, *, keep_after_epoch: float) -> dict[str, Any]:
+        """Prune the oldest records to free about bytes_to_free, never one at
+        or after keep_after_epoch. The row count comes from the database's
+        average bytes per row (records, indexes, full-text index, rollups).
+        Returns {"removed", "cutoff", "limited"} (limited: the keep floor
+        stopped it short)."""
+        with self._lock:
+            total = int(self._conn.execute("SELECT COUNT(*) FROM records").fetchone()[0])
+        if total == 0 or bytes_to_free <= 0:
+            return {"removed": 0, "cutoff": None, "limited": False}
+        live = int(self.space_usage()["db_live_bytes"]) or 1
+        rows = min(total, math.ceil(bytes_to_free / max(1.0, live / total)))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ts_epoch FROM records WHERE ts_epoch IS NOT NULL ORDER BY ts_epoch LIMIT 1 OFFSET ?",
+                (rows - 1,)).fetchone()
+        # Strictly older than the rows-th oldest time; every record when the
+        # offset runs past the end. Never at or after the keep floor.
+        cutoff = float(row[0]) if row else math.inf
+        limited = cutoff > keep_after_epoch
+        cutoff = min(cutoff, keep_after_epoch)
+        removed = self.prune_records_before(cutoff) if math.isfinite(cutoff) else 0
+        return {"removed": removed, "cutoff": cutoff, "limited": limited}
+
     @_locked
     def _prune_batch(self, cutoff: float, batch: int) -> int:
         ids = [int(row[0]) for row in self._conn.execute(

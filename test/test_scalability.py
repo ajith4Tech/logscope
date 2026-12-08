@@ -1,6 +1,7 @@
 """Scalability hardening: message templates stored at ingest and counted per
-hour (message_frequency without a Python call per row), and the behavioral
-detector's IP matching without a regex per (anomaly, IP)."""
+hour (message_frequency without a Python call per row), the behavioral
+detector's IP matching without a regex per (anomaly, IP), and size-based
+pruning with the disk_space alert."""
 
 from __future__ import annotations
 
@@ -12,16 +13,21 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "test"))
 
+from test_alerts import _advance, _app, _env, _rule  # noqa: E402, F401 - _env: autouse fixture
 from test_insights import make_job  # noqa: E402
 
 from webapp.api import behavioral as behavioral_mod  # noqa: E402
 from webapp.api import insights as insights_mod  # noqa: E402
+from webapp.api.alerts import DISK_GROUP  # noqa: E402
 from webapp.api.behavioral import BehavioralDetector  # noqa: E402
-from webapp.api.config import load_app_config  # noqa: E402
+from webapp.api.config import load_app_config, parse_size  # noqa: E402
 from webapp.api.insights import AnomalyStore, InsightsDetector, message_template  # noqa: E402
 from webapp.api.parser import make_record  # noqa: E402
 from webapp.api.storage import LogStorage, open_connection  # noqa: E402
@@ -341,3 +347,114 @@ def test_signature_types_is_not_a_regex_per_anomaly_and_ip(tmp_path, monkeypatch
     elapsed = time.perf_counter() - began
     assert searches[0] == 0  # 100 x 1000 = 100,000 compiled regexes before
     assert found and elapsed < 0.5, f"{elapsed:.3f} s"
+
+
+# -- 3. disk space ----------------------------------------------------------------------
+
+
+def test_parse_size():
+    assert parse_size(None, "x") == parse_size("", "x") == parse_size(0, "x") == 0
+    assert parse_size("16Gi", "x") == 16 * 1024**3
+    assert parse_size("500M", "x") == 500 * 1000**2
+    assert parse_size(1234, "x") == 1234
+    for bad in ("lots", "-1Gi", True):
+        with pytest.raises(ValueError):
+            parse_size(bad, "x")
+
+
+def _config(tmp_path, **backend):
+    raw = yaml.safe_load(CONFIG.read_text())
+    raw.setdefault("webapp", {}).setdefault("backend", {}).update(backend)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return load_app_config(path)
+
+
+def test_disk_settings_defaults_and_validation(tmp_path):
+    cfg = _config(tmp_path).webapp
+    assert (cfg.disk_prune_percent, cfg.disk_prune_target_percent, cfg.disk_alert_percent) == (85, 75, 80)
+    assert cfg.max_db_bytes == 0 and cfg.disk_prune_keep_hours == 24
+    assert _config(tmp_path, max_db_size="2Gi").webapp.max_db_bytes == 2 * 1024**3
+    for bad in ({"disk_prune_percent": 120}, {"disk_prune_target_percent": 90},
+                {"disk_prune_keep_hours": -1}, {"max_db_size": "huge"}):
+        with pytest.raises(ValueError):
+            _config(tmp_path, **bad)
+    assert _config(tmp_path, disk_prune_percent=0, disk_prune_target_percent=90).webapp.disk_prune_percent == 0
+
+
+def test_prune_for_space_removes_the_oldest_first_and_stops_at_the_keep_floor(tmp_path):
+    db = tmp_path / "c.sqlite"
+    storage = LogStorage(db)
+    _fill(storage)
+    conn = sqlite3.connect(db)
+    total, oldest = conn.execute("SELECT COUNT(*), MIN(ts_epoch) FROM records").fetchone()
+    live = storage.space_usage()["db_live_bytes"]
+    result = storage.prune_for_space(live // 4, keep_after_epoch=(NOW - timedelta(days=1)).timestamp())
+    left, new_oldest = conn.execute("SELECT COUNT(*), MIN(ts_epoch) FROM records").fetchone()
+    assert result["removed"] == total - left > 0 and not result["limited"]
+    assert 0.1 < result["removed"] / total < 0.5  # about a quarter of the rows for a quarter of the bytes
+    assert new_oldest >= result["cutoff"] > oldest
+    _rollups_exact(db)
+
+    floor = (NOW - timedelta(days=2)).timestamp()
+    result = storage.prune_for_space(live * 10, keep_after_epoch=floor)
+    assert result["limited"]
+    assert conn.execute("SELECT MIN(ts_epoch) FROM records").fetchone()[0] >= floor
+    assert conn.execute("SELECT COUNT(*) FROM records WHERE ts_epoch >= ?", (floor,)).fetchone()[0] > 0
+    _rollups_exact(db)
+
+
+def test_ingest_loop_prunes_for_space_and_disk_space_alerts(tmp_path, monkeypatch):
+    app = _app(tmp_path)
+    _fill(app.storage)
+    before = app.storage.get_status()["total_records"]
+    usage = {"db_live_bytes": app.storage.space_usage()["db_live_bytes"], "used_percent": 50.0,
+             "disk_total_bytes": 10 * app.storage.space_usage()["db_live_bytes"]}
+    monkeypatch.setattr(app.storage, "space_usage", lambda: dict(usage))
+    monkeypatch.setattr("webapp.api.server.time.time", lambda: NOW.timestamp())
+
+    app._maybe_prune_for_space()  # below every threshold: nothing happens
+    _advance(app, 60)
+    assert app.storage.get_status()["total_records"] == before
+    assert not app.alerts.meta_firing(DISK_GROUP)
+
+    usage["used_percent"] = 81.0  # alert, no pruning yet
+    _advance(app, 60)
+    assert app.alerts.meta_firing(DISK_GROUP)
+    message = app.alerts.meta_message({"group_key": DISK_GROUP, "state": "firing",
+                                       "detail": json.dumps(app.disk_state())})
+    assert "running out of space" in message.title and "81% used" in "\n".join(message.lines)
+
+    usage["used_percent"] = 90.0  # prune: 15% of the volume = 1.5x the database
+    app._maybe_prune_for_space()
+    assert app.storage.get_status()["total_records"] < before
+    floor = (NOW - timedelta(hours=24)).timestamp()
+    conn = sqlite3.connect(tmp_path / "cache.sqlite")
+    assert conn.execute("SELECT COUNT(*) FROM records WHERE ts_epoch >= ?", (floor,)).fetchone()[0] > 0
+    assert app.disk_state()["pruned_records"] > 0
+
+    usage["used_percent"] = 40.0  # space is back, but records were pruned early today: still firing
+    app._maybe_prune_for_space()
+    _advance(app, 60)
+    assert app.alerts.meta_firing(DISK_GROUP)
+    app._space_prunes.clear()
+    _advance(app, 60)
+    assert not app.alerts.meta_firing(DISK_GROUP)
+    events = sqlite3.connect(tmp_path / "state" / "state.sqlite").execute(
+        "SELECT state FROM alert_events WHERE rule_id IS NULL AND group_key = ? ORDER BY id", (DISK_GROUP,)).fetchall()
+    assert [e[0] for e in events] == ["firing", "resolved"]
+
+
+def test_max_db_size_budget_prunes_even_on_an_empty_disk(tmp_path, monkeypatch):
+    app = _app(tmp_path)
+    _fill(app.storage)
+    live = app.storage.space_usage()["db_live_bytes"]
+    from dataclasses import replace
+    app.cfg = replace(app.cfg, webapp=replace(app.cfg.webapp, max_db_bytes=int(live * 0.8)))
+    monkeypatch.setattr("webapp.api.server.time.time", lambda: NOW.timestamp())
+    before = app.storage.get_status()["total_records"]
+    app._maybe_prune_for_space()
+    assert app.storage.get_status()["total_records"] < before
+    state = app.disk_state()
+    assert state["alert"] and state["pruned_records"] > 0
+    assert app.storage.space_usage()["db_live_bytes"] < live

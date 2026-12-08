@@ -839,6 +839,16 @@ fills, writes fail and are rolled back: ingest stops advancing its S3 cursors
 (nothing is skipped, it resumes when space is freed) and the failure shows in
 `last_error`. SQLite's temporary files go to the PVC (`SQLITE_TMPDIR=/data`)
 rather than the size-limited `/tmp` emptyDir, so size the PVC for the
-database plus headroom for one copy of it (backup, compaction) — the 2Gi
-default suits small clusters only; check `db_bytes` after the first days of
-retention.
+database plus headroom for one copy of it (backup, compaction): about 700
+bytes per cached record; the 20Gi default holds roughly 25M records. An
+existing claim keeps its size on upgrade unless `persistence.allowResize` is
+set (the storage class must allow expansion; k3s local-path does not).
+
+Before the volume fills, the oldest cached records are pruned, whatever the
+retention: once the volume is `webapp.backend.disk_prune_percent` (85) full
+or the database reaches `max_db_size` (default: the claim's size, since
+local-path and hostPath volumes do not enforce it and their percent is the
+node's disk), down to `disk_prune_target_percent` (75) / 90% of the budget.
+Records newer than `disk_prune_keep_hours` (24) are never pruned for space.
+The `disk_space` alert goes to the default channel at `disk_alert_percent`
+(80), and for a day after any early pruning.

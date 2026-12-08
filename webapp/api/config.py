@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,24 @@ DEFAULT_BACKEND = {
     # Records older than this are pruned from the local cache. None = follow
     # sinks.s3.retention_days (the source objects expire then anyway); 0 = keep forever.
     "retention_days": None,
+    # Size-based pruning, independent of retention_days: once the cache
+    # volume is this full (percent; free pages inside the database count as
+    # free), the oldest records are pruned until it is at
+    # disk_prune_target_percent. 0 = off. On a volume that does not enforce
+    # its size (e.g. k3s local-path, a hostPath) the percent is of the node's
+    # disk: set max_db_size too.
+    "disk_prune_percent": 85,
+    "disk_prune_target_percent": 75,
+    # The same for the database's own size (bytes, or e.g. "16Gi", "500M"):
+    # prune to 90% of it once it is exceeded. Empty/0 = no budget.
+    "max_db_size": None,
+    # Records newer than this are never pruned for space (ingest then stops
+    # on a full disk, as before, and disk_space fires).
+    "disk_prune_keep_hours": 24,
+    # disk_space alert (default channel) at this usage, before pruning starts;
+    # it also fires while records were pruned early for space in the last
+    # day. 0 = off.
+    "disk_alert_percent": 80,
 }
 
 DEFAULT_INSIGHTS = {
@@ -200,6 +219,11 @@ class BackendConfig:
     s3_lookback_secs: int = 3600
     retention_days: int = 0
     state_db_path: Path | None = None  # None = state.default_state_db_path()
+    disk_prune_percent: float = 85
+    disk_prune_target_percent: float = 75
+    max_db_bytes: int = 0
+    disk_prune_keep_hours: float = 24
+    disk_alert_percent: float = 80
 
 
 @dataclass(frozen=True)
@@ -496,6 +520,16 @@ def load_app_config(config_path: Path) -> AppConfig:
     ):
         if int(value) < minimum:
             raise ValueError(f"webapp.{section}.{key} must be >= {minimum}, got {value!r}")
+    for key in ("disk_prune_percent", "disk_prune_target_percent", "disk_alert_percent"):
+        value = float(backend[key])
+        if not 0 <= value <= 100:
+            raise ValueError(f"webapp.backend.{key} must be between 0 and 100, got {backend[key]!r}")
+    if float(backend["disk_prune_percent"]) and \
+            not 0 < float(backend["disk_prune_target_percent"]) < float(backend["disk_prune_percent"]):
+        raise ValueError("webapp.backend.disk_prune_target_percent must be above 0 and below disk_prune_percent")
+    if float(backend["disk_prune_keep_hours"]) < 0:
+        raise ValueError("webapp.backend.disk_prune_keep_hours must be >= 0")
+    max_db_bytes = parse_size(backend.get("max_db_size"), "webapp.backend.max_db_size")
     if int(backend["page_size_default"]) > int(backend["page_size_max"]):
         raise ValueError("webapp.backend.page_size_default must not exceed page_size_max")
 
@@ -578,6 +612,11 @@ def load_app_config(config_path: Path) -> AppConfig:
             page_size_max=int(backend["page_size_max"]),
             s3_lookback_secs=int(backend["s3_lookback_secs"]),
             retention_days=int(retention_days),
+            disk_prune_percent=float(backend["disk_prune_percent"]),
+            disk_prune_target_percent=float(backend["disk_prune_target_percent"]),
+            max_db_bytes=max_db_bytes,
+            disk_prune_keep_hours=float(backend["disk_prune_keep_hours"]),
+            disk_alert_percent=float(backend["disk_alert_percent"]),
             state_db_path=Path(str(backend["state_db_path"] or default_state_db_path())).expanduser(),
         ),
         insights=InsightsConfig(
@@ -648,6 +687,28 @@ def prefix_root(cfg: AppConfig) -> str:
     base = cfg.s3_key_prefix.split("{{ log_type }}", 1)[0]
     base = base.split("%Y", 1)[0]
     return base if base.endswith("/") else base + "/"
+
+
+_SIZE_UNITS = {"": 1, "k": 1000, "m": 1000**2, "g": 1000**3, "t": 1000**4,
+               "ki": 1024, "mi": 1024**2, "gi": 1024**3, "ti": 1024**4}
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]i?)?b?\s*$", re.IGNORECASE)
+
+
+def parse_size(value: Any, name: str) -> int:
+    """Bytes from an int or a Kubernetes-style quantity ("16Gi", "500M");
+    None, "" and 0 are 0 (no limit)."""
+    if value in (None, "", 0, "0"):
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a size like 16Gi or a number of bytes, got {value!r}")
+    if isinstance(value, (int, float)):
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0, got {value!r}")
+        return int(value)
+    match = _SIZE_RE.match(str(value))
+    if not match:
+        raise ValueError(f"{name} must be a size like 16Gi or a number of bytes, got {value!r}")
+    return int(float(match.group(1)) * _SIZE_UNITS[(match.group(2) or "").lower()])
 
 
 def source_prefixes(cfg: AppConfig) -> list[dict[str, str]]:

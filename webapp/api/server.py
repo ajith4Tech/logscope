@@ -54,7 +54,7 @@ from .ai_summary import (
     summarize_anomalies_batch,
     summarize_anomaly,
 )
-from .alerts import AlertEngine, AlertRules, RuleError, backtest
+from .alerts import DISK_GROUP, AlertEngine, AlertRules, RuleError, backtest
 from .behavioral import BehavioralDetector
 from .channels import ENV_CHANNEL_ID, ChannelError, ChannelStore
 from .config import AppConfig, falco_warnings, load_app_config, prefix_root, source_prefixes
@@ -83,6 +83,8 @@ from .vulnscan import VulnScanner, VulnStore
 
 _MAX_BODY_BYTES = 1024 * 1024  # JSON bodies are tiny; refuse anything larger
 _PRUNE_INTERVAL_SECS = 3600
+# disk_space stays firing this long after records were pruned early for space.
+_SPACE_PRUNE_ALERT_SECS = 24 * 3600
 _DB_BUSY_GRACE_SECS = 60  # readiness tolerates the shared DB connection being busy this long
 _DEFAULT_AI_RATE_LIMIT_PER_MINUTE = 10
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -1173,6 +1175,12 @@ class WebApp:
             _env_int("LOGSCOPE_AI_RATE_LIMIT_PER_MINUTE", _DEFAULT_AI_RATE_LIMIT_PER_MINUTE)
         )
         self._last_prune_at: float | None = None
+        # Size-based pruning: (wall time, records removed) of each run in the
+        # last _SPACE_PRUNE_ALERT_SECS, and whether the keep floor stopped one.
+        self._space_prunes: list[tuple[float, int]] = []
+        self._space_prune_limited = False
+        self._space_lock = threading.Lock()  # the ingest loop writes, the alert evaluator reads
+        self.alerts.set_disk_check(self.disk_state)
         self._last_optimize_at: float | None = None
         self._last_fts_merge_day = None
         self._db_busy_since: float | None = None
@@ -1224,6 +1232,7 @@ class WebApp:
             try:
                 self.ingestor.ingest_once()
                 self._maybe_prune()
+                self._maybe_prune_for_space()
                 self._maybe_maintain()
             except Exception:
                 logger.exception("Ingest loop iteration failed")
@@ -1311,6 +1320,66 @@ class WebApp:
         removed = self.storage.prune_records_before(cutoff.timestamp())
         if removed:
             logger.info("Pruned %d cached records older than %s", removed, cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def _space_targets(self, usage: dict[str, Any]) -> tuple[int, list[str]]:
+        """(bytes to free, why) under the size-based pruning settings."""
+        backend = self.cfg.webapp
+        need, why = 0, []
+        percent, total = usage.get("used_percent"), usage.get("disk_total_bytes")
+        if backend.disk_prune_percent and percent is not None and total and percent >= backend.disk_prune_percent:
+            need = max(need, int((percent - backend.disk_prune_target_percent) / 100 * total))
+            why.append(f"volume {percent:.0f}% used (prune at {backend.disk_prune_percent:g}%)")
+        if backend.max_db_bytes and usage["db_live_bytes"] >= backend.max_db_bytes:
+            need = max(need, int(usage["db_live_bytes"] - 0.9 * backend.max_db_bytes))
+            why.append(f"database {usage['db_live_bytes']} bytes, budget {backend.max_db_bytes}")
+        return need, why
+
+    def _maybe_prune_for_space(self) -> None:
+        """Prune the oldest records once the volume or the database passes its
+        limit (webapp.backend.disk_prune_percent / max_db_size), whatever
+        retention_days says, so a full disk degrades retention instead of
+        stopping ingest. Records newer than disk_prune_keep_hours are kept."""
+        backend = self.cfg.webapp
+        if not backend.disk_prune_percent and not backend.max_db_bytes:
+            return
+        need, why = self._space_targets(self.storage.space_usage())
+        if need <= 0:
+            self._space_prune_limited = False
+            return
+        keep_after = time.time() - backend.disk_prune_keep_hours * 3600
+        result = self.storage.prune_for_space(need, keep_after_epoch=keep_after)
+        self._space_prune_limited = bool(result["limited"])
+        if result["removed"]:
+            with self._space_lock:
+                self._space_prunes.append((time.time(), int(result["removed"])))
+        logger.warning("Disk space: %s; pruned %d oldest cached records%s", "; ".join(why), result["removed"],
+                       f" (stopped at the {backend.disk_prune_keep_hours:g} h keep floor)" if result["limited"] else "")
+
+    def disk_state(self) -> dict[str, Any] | None:
+        """The disk_space alert's input (alerts.set_disk_check): alert while the
+        volume or database is near its limit, the keep floor stopped a prune,
+        or records were pruned early for space in the last day."""
+        backend = self.cfg.webapp
+        usage = self.storage.space_usage()
+        percent = usage.get("used_percent")
+        cutoff = time.time() - _SPACE_PRUNE_ALERT_SECS
+        with self._space_lock:
+            self._space_prunes = [p for p in self._space_prunes if p[0] >= cutoff]
+            pruned = sum(n for _, n in self._space_prunes)
+        reasons = []
+        if backend.disk_alert_percent and percent is not None and percent >= backend.disk_alert_percent:
+            reasons.append(f"Cache volume {percent:.0f}% used (alert at {backend.disk_alert_percent:g}%)")
+        if backend.max_db_bytes and usage["db_live_bytes"] >= 0.9 * backend.max_db_bytes:
+            reasons.append(f"Database at {100 * usage['db_live_bytes'] / backend.max_db_bytes:.0f}% of max_db_size")
+        if self._space_prune_limited:
+            reasons.append(f"Pruning for space stopped at the {backend.disk_prune_keep_hours:g} h keep floor: "
+                           "ingest stops when the volume fills")
+        if pruned:
+            reasons.append("Records were pruned early for space in the last 24 h")
+        return {"alert": bool(reasons), "reasons": reasons, "used_percent": percent,
+                "alert_percent": backend.disk_alert_percent or None,
+                "prune_percent": backend.disk_prune_percent or None, "db_live_bytes": usage["db_live_bytes"],
+                "max_db_bytes": backend.max_db_bytes or None, "pruned_records": pruned}
 
     def healthy(self) -> bool:
         # Liveness stays "the ingest loop is running": S3 or AI outages must not
@@ -1417,6 +1486,7 @@ class WebApp:
             # Alert windows end here, not at now (see alerts.compute_watermark).
             status["watermark"] = self.alerts.watermark()
             status["alerts"] = {"firing": self.alerts.firing_count(), "pipeline_stale": self.alerts.pipeline_firing(),
+                                "disk_space": self.alerts.meta_firing(DISK_GROUP),
                                 "last_tick_at": self.alerts.last_tick_at, "last_error": self.alerts.last_error,
                                 "delivery": self.alerts.delivery_status()}
         except sqlite3.Error as exc:

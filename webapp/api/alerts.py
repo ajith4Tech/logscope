@@ -23,6 +23,11 @@ A muted rule records events but sends nothing. Every transition is an
 alert_events row, and the in-memory state is rebuilt from them at start, so
 a restart neither forgets a firing alert nor notifies it again.
 
+Monitoring the monitor: besides pipeline_stale, disk_space goes to the default
+channel through the same durable delivery. It fires on the state the web app
+reports (see set_disk_check): the cache volume or database near its limit, or
+records pruned early for space.
+
 Delivery is durable: a notification is an alert_events row with
 notified = queued and its next_attempt_at; the delivery thread sends what is
 due, so a restart resumes pending (and backing-off) deliveries from the
@@ -44,6 +49,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -88,6 +94,9 @@ SAMPLE_ROWS = 500
 SPARK_POINTS = 30
 STALE_FACTOR = 3
 PIPELINE_GROUP = "pipeline_stale"
+DISK_GROUP = "disk_space"
+# Rule-less alerts about Logscope itself, kept in the evaluation state.
+META_GROUPS = (PIPELINE_GROUP, DISK_GROUP)
 # alert_events.notified: what happened to the notification of this event.
 # NOTIFY_FAILED is only found in rows written before durable delivery.
 NOTIFY_NONE, NOTIFY_SENT, NOTIFY_QUEUED, NOTIFY_FAILED, NOTIFY_FAILED_FINAL, NOTIFY_SUPERSEDED = 0, 1, 2, 3, 4, 5
@@ -481,6 +490,8 @@ class AlertEngine:
                                        Callable[[dict[str, Any]], Message]]] = {}
         self.last_tick_at: str | None = None
         self.last_error: str | None = None
+        # () -> {"alert": bool, ...detail} for disk_space, or None (off).
+        self._disk_check: Callable[[], dict[str, Any] | None] | None = None
         self.rebuild()
 
     # -- lifecycle -----------------------------------------------------------------
@@ -532,14 +543,14 @@ class AlertEngine:
                 "GROUP BY rule_id, group_key").fetchall()
         groups: dict[tuple[int | None, str], GroupState] = {}
         for row in rows:
-            if row["rule_id"] is None and row["group_key"] != PIPELINE_GROUP:
+            if row["rule_id"] is None and row["group_key"] not in META_GROUPS:
                 continue  # an external notification (notify_external): no evaluation state
             state = row["state"] if row["state"] in ("ok", "pending", "firing", "resolved") else "ok"
             groups[(row["rule_id"], row["group_key"])] = GroupState(
                 state=state, streak=int(row["streak"] or 0), value=row["value"], since=row["ts"],
                 last_window_end=_parse(row["window_end"]), last_result=state)
         for rule_id, group_key, ts in notified:
-            if rule_id is None and group_key != PIPELINE_GROUP:
+            if rule_id is None and group_key not in META_GROUPS:
                 continue
             groups.setdefault((rule_id, group_key), GroupState()).last_notified_at = _parse(ts)
         with self._lock:
@@ -585,7 +596,7 @@ class AlertEngine:
         """Queue one notification for a registered source, at most once per
         group_key: a repeat (e.g. after a restart) returns the existing
         event id instead of sending again."""
-        if group_key == PIPELINE_GROUP or self._source(group_key) is None:
+        if group_key in META_GROUPS or self._source(group_key) is None:
             raise ValueError(f"no notification source for {group_key!r}")
         with self._db.lock:
             row = self._db.conn.execute(
@@ -666,6 +677,7 @@ class AlertEngine:
                 continue
             self.evaluate(rule, at, now)
             evaluated += 1
+        self._disk_alert(now)
         if self._last_prune is None or (now - self._last_prune).total_seconds() >= PRUNE_EVERY_SECS:
             self._last_prune = now
             self.prune()
@@ -773,17 +785,38 @@ class AlertEngine:
     # -- pipeline_stale -------------------------------------------------------------
 
     def _pipeline_alert(self, mark: dict[str, Any], now: datetime) -> None:
-        key = (None, PIPELINE_GROUP)
+        self._meta_alert(PIPELINE_GROUP, bool(mark["stale"]),
+                         {"watermark": mark["at"], "lag_secs": mark["lag_secs"]}, now)
+
+    def _meta_alert(self, group_key: str, firing: bool, detail: dict[str, Any], now: datetime) -> None:
+        """One rule-less alert about Logscope itself (META_GROUPS): an event
+        and a notification when it starts firing and when it resolves."""
+        key = (None, group_key)
         with self._lock:
             group = self._groups.setdefault(key, GroupState())
-            if mark["stale"] and group.state != "firing":
-                detail = json.dumps({"watermark": mark["at"], "lag_secs": mark["lag_secs"]})
-                self._event(None, PIPELINE_GROUP, group.state, "firing", notify=True, detail=detail)
+            if firing and group.state != "firing":
+                self._event(None, group_key, group.state, "firing", notify=True, detail=json.dumps(detail))
                 group.state, group.since, group.last_notified_at = "firing", iso_js(now), now
-            elif not mark["stale"] and group.state == "firing":
-                detail = json.dumps({"watermark": mark["at"], "lag_secs": mark["lag_secs"]})
-                self._event(None, PIPELINE_GROUP, "firing", "resolved", notify=True, detail=detail)
+            elif not firing and group.state == "firing":
+                self._event(None, group_key, "firing", "resolved", notify=True, detail=json.dumps(detail))
                 group.state, group.since = "ok", iso_js(now)
+
+    def set_disk_check(self, check: Callable[[], dict[str, Any] | None]) -> None:
+        """check() -> {"alert": bool, ...detail} (or None: unknown, no change),
+        evaluated every tick for the disk_space alert."""
+        self._disk_check = check
+
+    def _disk_alert(self, now: datetime) -> None:
+        if self._disk_check is None:
+            return
+        try:
+            state = self._disk_check()
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("Disk check failed (%s)", type(exc).__name__)
+            return
+        if state is not None:
+            self._meta_alert(DISK_GROUP, bool(state.get("alert")), {k: v for k, v in state.items() if k != "alert"},
+                             now)
 
     # -- delivery ---------------------------------------------------------------------
 
@@ -847,7 +880,7 @@ class AlertEngine:
         if due:
             if event["rule_id"] is None:
                 source = self._source(str(event["group_key"] or ""))
-                message = source[1](event) if source is not None else self.pipeline_message(event)
+                message = source[1](event) if source is not None else self.meta_message(event)
             else:
                 # A retry does not ask the AI again: one metered call per notification.
                 message = self.message(self.rules.get(event["rule_id"]), event, ai=not event.get("attempts"))
@@ -1061,6 +1094,38 @@ class AlertEngine:
             data["ai_summary"] = ai_text
         return Message(title=title, lines=lines, links=[("Open in Logscope", url)] if url else [], data=data)
 
+    def meta_message(self, event: dict[str, Any]) -> Message:
+        """The notification of a rule-less alert about Logscope itself."""
+        group_key = event.get("group_key")
+        if group_key == DISK_GROUP:
+            return self.disk_message(event)
+        return self.pipeline_message(event)
+
+    @staticmethod
+    def _detail(event: dict[str, Any]) -> dict[str, Any]:
+        try:
+            detail = json.loads(event.get("detail") or "{}")
+        except ValueError:
+            return {}
+        return detail if isinstance(detail, dict) else {}
+
+    def disk_message(self, event: dict[str, Any]) -> Message:
+        detail = self._detail(event)
+        firing = event["state"] == "firing"
+        title = "FIRING · Logscope storage is running out of space" if firing else "RESOLVED · Logscope storage has room"
+        lines = [f"**{_inline(reason, 200, code=False)}**" for reason in detail.get("reasons") or []]
+        if detail.get("used_percent") is not None:
+            lines.append(f"Volume {float(detail['used_percent']):.0f}% used"
+                         + (f" (prune at {detail['prune_percent']}%)" if detail.get("prune_percent") else ""))
+        if detail.get("pruned_records"):
+            lines.append(f"{detail['pruned_records']} oldest cached records were pruned early to free space; "
+                         "the cache now holds less than the configured retention.")
+        url = f"{self._public_url}/?tab=pipeline" if self._public_url else None
+        data = {"rule": {"id": None, "name": DISK_GROUP}, "group": None, "value": detail.get("used_percent"),
+                "threshold": detail.get("alert_percent"), "window": None, "state": event["state"], "url": url,
+                "labels": {}, "templates": []}
+        return Message(title=title, lines=lines, links=[("Pipeline", url)] if url else [], data=data)
+
     def pipeline_message(self, event: dict[str, Any]) -> Message:
         try:
             detail = json.loads(event.get("detail") or "{}")
@@ -1131,8 +1196,11 @@ class AlertEngine:
         return len(rules)
 
     def pipeline_firing(self) -> bool:
+        return self.meta_firing(PIPELINE_GROUP)
+
+    def meta_firing(self, group_key: str) -> bool:
         with self._lock:
-            group = self._groups.get((None, PIPELINE_GROUP))
+            group = self._groups.get((None, group_key))
             return bool(group and group.state == "firing")
 
     def events(self, *, rule_id: int | None = None, state: str | None = None, since: str | None = None,

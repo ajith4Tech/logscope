@@ -225,11 +225,21 @@ resources:
   limits: {cpu: "1", memory: 512Mi}
 
 # SQLite cache + anomaly triage state. Disabled = emptyDir (state lost on restart).
+# Size it for about 700 bytes per cached log record (indexes and full-text
+# index included) over the retention period, plus headroom for one copy of the
+# database (SQLite temporary files, compaction): 20Gi holds roughly 25M
+# records. The cache prunes its oldest records before the volume fills (see
+# webapp.backend.disk_prune_percent / max_db_size).
 persistence:
   enabled: true
-  size: 2Gi
+  size: 20Gi
   storageClass: ""    # empty = cluster default
   existingClaim: ""
+  # An existing claim keeps its current size on upgrade: many storage classes
+  # (k3s local-path among them) cannot resize a claim, and Kubernetes rejects
+  # the change. Set true to request `size` for an existing claim (the class
+  # must have allowVolumeExpansion: true).
+  allowResize: false
 
 webapp:
   logLevel: INFO
@@ -250,6 +260,19 @@ webapp:
     page_size_default: 200
     page_size_max: 1000
     s3_lookback_secs: 3600
+    # Size-based pruning (independent of the S3 retention): prune the oldest
+    # cached records once the volume is disk_prune_percent full, down to
+    # disk_prune_target_percent; never records newer than
+    # disk_prune_keep_hours. disk_space alerts (default channel) at
+    # disk_alert_percent. On volumes that do not enforce their size (k3s
+    # local-path, hostPath) the percent is of the node's disk, so the
+    # database is also held to max_db_size, which defaults to the claim's
+    # size. Set any percent to 0 to turn that part off.
+    disk_prune_percent: 85
+    disk_prune_target_percent: 75
+    disk_alert_percent: 80
+    disk_prune_keep_hours: 24
+    max_db_size: ""   # "" = the PVC's size (persistence); e.g. 16Gi
   insights:
     enabled: true     # any other webapp.insights key from config.example.yaml may be added
   # kubectl actions are disabled (LOGSCOPE_ACTIONS_ENABLED=false) unless

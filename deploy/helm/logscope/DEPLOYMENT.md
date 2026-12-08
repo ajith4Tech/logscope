@@ -49,7 +49,7 @@ Every setting is in [values.yaml](values.yaml).
 |---|---|---|---|
 | **Logscope web app / API** | Deployment (1 replica, `Recreate`) | **Always** | UI and API on port 8000. Polls S3, caches in SQLite, detects anomalies, calls the AI provider. Non-root, read-only root FS, no Kubernetes API token. Cluster actions (kubectl) are disabled |
 | Service | ClusterIP, port 8000 | Always | `<release>-webapp` |
-| PersistentVolumeClaim | 2Gi ⚙, default StorageClass ⚙ | Always (⚙ `persistence`) | SQLite log cache and anomaly triage state. Kept on `helm uninstall` |
+| PersistentVolumeClaim | 20Gi ⚙ (an existing claim keeps its size), default StorageClass ⚙ | Always (⚙ `persistence`) | SQLite log cache and anomaly triage state. Kept on `helm uninstall` |
 | ConfigMap | web app `config.yaml` | Always | S3 location, classification, AI provider/model defaults (the Settings tab can override them at runtime). **No credentials** |
 | Secret(s) | Opaque | Only for credentials given inline in values ⚙ | Otherwise the chart references existing Secrets |
 | NetworkPolicy | ingress-only | Default on ⚙ | Only Traefik (kube-system) may reach port 8000. Egress is not restricted by the chart; with a default-deny egress policy, allow S3, the AI provider, DNS and every alert channel host (README → "NetworkPolicy and egress") |

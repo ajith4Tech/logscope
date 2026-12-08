@@ -47,6 +47,22 @@
 {{- if or .Values.kubectl.enabled .Values.security.vulnerabilityScanning.enabled }}true{{ end -}}
 {{- end -}}
 
+{{/*
+The data claim's requested size: an existing claim keeps the size it has
+unless persistence.allowResize (most storage classes cannot resize, and
+Kubernetes rejects the change). lookup is empty under `helm template`.
+*/}}
+{{- define "logscope.pvcSize" -}}
+{{- $size := .Values.persistence.size -}}
+{{- if not .Values.persistence.allowResize -}}
+{{- $claim := lookup "v1" "PersistentVolumeClaim" (include "logscope.namespace" .) (printf "%s-data" (include "logscope.fullname" .)) -}}
+{{- if $claim -}}
+{{- $size = $claim.spec.resources.requests.storage | default $size -}}
+{{- end -}}
+{{- end -}}
+{{- $size -}}
+{{- end -}}
+
 {{- define "logscope.namespace" -}}
 {{- default .Release.Namespace .Values.namespace -}}
 {{- end -}}

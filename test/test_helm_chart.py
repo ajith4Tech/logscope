@@ -475,3 +475,23 @@ def test_vulnerability_view_has_its_own_read_only_cluster_role():
     config = yaml.safe_load(_find(docs, "ConfigMap", "logscope-webapp-config")["data"]["config.yaml"])
     assert config["webapp"]["security"]["vulnscan"] == {"enabled": True, "poll_interval_s": 1800,
                                                         "kev_refresh_s": 86400, "exposed_workloads": ["shop/wordpress"]}
+
+
+def test_volume_default_and_database_budget_follow_the_claim():
+    docs, _ = _helm(BASE)
+    assert _find(docs, "PersistentVolumeClaim", "logscope-webapp-data")["spec"]["resources"]["requests"][
+        "storage"] == "20Gi"
+    backend = yaml.safe_load(_find(docs, "ConfigMap", "logscope-webapp-config")["data"]["config.yaml"])["webapp"][
+        "backend"]
+    # local-path / hostPath volumes do not enforce their size: the database is held to the claim's.
+    assert backend["max_db_size"] == "20Gi"
+    assert (backend["disk_prune_percent"], backend["disk_prune_target_percent"], backend["disk_alert_percent"]) == (
+        85, 75, 80)
+    docs, _ = _helm(_merge(BASE, {"persistence": {"size": "50Gi"}, "webapp": {"backend": {"max_db_size": "30Gi"}}}))
+    assert yaml.safe_load(_find(docs, "ConfigMap", "logscope-webapp-config")["data"]["config.yaml"])["webapp"][
+        "backend"]["max_db_size"] == "30Gi"
+    docs, _ = _helm(_merge(BASE, {"persistence": {"existingClaim": "mine"}}))
+    assert not yaml.safe_load(_find(docs, "ConfigMap", "logscope-webapp-config")["data"]["config.yaml"])["webapp"][
+        "backend"]["max_db_size"]
+    # An existing claim keeps its size (lookup; not resolvable under `helm template`).
+    assert "lookup \"v1\" \"PersistentVolumeClaim\"" in (CHART / "templates" / "_helpers.tpl").read_text()
