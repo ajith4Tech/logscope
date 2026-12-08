@@ -36,3 +36,6 @@ deploy/vector.yaml
 deploy/values-*.yaml
 deploy/namespace.yaml
 deploy/backup-cronjob.yaml
+
+BITS_WILP_DevOps_output.pdf
+docs/devops-course-notes.md
